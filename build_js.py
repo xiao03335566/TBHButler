@@ -1829,57 +1829,58 @@ liteProcessCraft = function () {
 
 
 # ---------------------------------------------------------------------------
-# 2026-12-17 游戏更新（GameAssembly.dll 载入大小 127385600）兼容。
-# 混淆名整体换了一套，还加了同签名的假方法。这里只适配自动开箱、自动存仓（含材料箱）；
-# 合成、腐蚀、制作、交易船、自动地图在新版里先强制关闭，等逐个核对后再放开。
-# 旧版（114753536）走原来的名字，不受影响。
+# 新版游戏兼容。混淆名每次更新都会整体换一套，还有同签名的假方法，所以名字、RVA、字段偏移都按版本写死并逐个核对。
+# 2026-12-17 版（载入大小 127385600）首次适配；2026-12-21 17:33 更新（载入大小 120930304，Steam build 27565965）
+# 类名基本没变，方法名、字段名整体平移了 0~45 位，下面的表按新版逐个对过签名和字段类型。
+# 2026-12-24 更新（载入大小 120963072，Steam build 27620430）：名字和字段偏移都没变，只有一部分方法地址挪了。
+# 交易船在新版里仍强制关闭。旧版（114753536）走原来的名字，不受影响。
 NEW_BUILD_JS = r"""
-var TBH_NEW_BUILD_SIZE = 127385600;
+var TBH_NEW_BUILD_SIZE = 120963072;
 function tbhNewBuild() { try { return GA.size === TBH_NEW_BUILD_SIZE; } catch (e) { return false; } }
 var TBH_NEW_NAMES = {
-    sj: 'tc', '<>9__19_0': '<>9__21_0', vq: 'xl', binj: 'bwpf', zc: 'bco',
-    bjkb: 'bxtt', bjkf: 'bxty', bjkg: 'bxtz', bknd: 'cdhr', bknf: 'cdht', bkmy: 'cdhm',
-    xp: 'zu', vs: 'xo', lel: 'nlr', bike: 'bwll', bikg: 'bwln', bikk: 'bwlr',
-    bjcd: 'bxfw', blby: 'cege', birr: 'bwtf', biry: 'bwtm', vu: 'xr',
-    jjt: 'lgq', jjk: 'lfg', jmg: 'ljx', jiw: 'len',
-    xi: 'zn', bizd: 'bxcu', bizp: 'bxdg', bizo: 'bxdf', bizw: 'bxdo', bgoq: 'btkf', bksa: 'cdsx',
+    sj: 'tc', '<>9__19_0': '<>9__21_0', vq: 'xl', binj: 'bwqe', zc: 'bco',
+    bjkb: 'bxut', bjkf: 'bxuy', bjkg: 'bxuz', bknd: 'cdjk', bknf: 'cdjm', bkmy: 'cdjf',
+    xp: 'zu', vs: 'xo', lel: 'nlt', bike: 'bwmk', bikg: 'bwmm', bikk: 'bwmq',
+    bjcd: 'bxgw', blby: 'cehx', birr: 'bwue', biry: 'bwul', vu: 'xr',
+    jjt: 'lgr', jjk: 'lfh', jmg: 'ljy', jiw: 'leo',
+    xi: 'zn', bizd: 'bxdt', bizp: 'bxef', bizo: 'bxee', bizw: 'bxeo', bgoq: 'btlb', bksa: 'cduq',
     iko: 'jtd', iku: 'jte'
 };
 var TBH_NEW_TYPES = { "xo.StageCache": "zt.StageCache" };
 function tbhType(t) { return tbhNewBuild() && TBH_NEW_TYPES.hasOwnProperty(t) ? TBH_NEW_TYPES[t] : t; }
 var TBH_NEW_STAGE = {
-    validateEnter: { rva: 0xb8de20, className: 'zn', methodName: 'ndq', argCount: 1 },
-    enterStage: { rva: 0xb8e200, className: 'zn', methodName: 'nds', argCount: 2 },
-    validatePlague: { rva: 0xb8df80, className: 'zn', methodName: 'ndr', argCount: 1 },
-    returnScene: { rva: 0xb8f7a0, className: 'zn', methodName: 'nee', argCount: 2 }
+    validateEnter: { rva: 0x99ad50, className: 'zn', methodName: 'nds', argCount: 1 },
+    enterStage: { rva: 0x99b130, className: 'zn', methodName: 'ndu', argCount: 2 },
+    validatePlague: { rva: 0x99aeb0, className: 'zn', methodName: 'ndt', argCount: 1 },
+    returnScene: { rva: 0x99c8f0, className: 'zn', methodName: 'neg', argCount: 2 }
 };
 function tbhName(n) { return tbhNewBuild() && TBH_NEW_NAMES.hasOwnProperty(n) ? TBH_NEW_NAMES[n] : n; }
 function tbhExchangeOwner() {
     return tbhNewBuild() ? classInfo('TaskbarHero', 'SteamInventoryAdapter') : classInfo('', 'zw');
 }
 var TBH_NEW_ANCHORS = [
-    {ns:'', owner:'tc', name:'kcx', argc:2, rva:0x9f71e0, result:'System.Void'},
-    {ns:'TaskbarHero.UI', owner:'StageBox', name:'yjl', argc:1, rva:0x1084210, result:'System.Void'},
-    {ns:'', owner:'xy', name:'mbu', argc:0, rva:0xb376c0, result:'System.Boolean'}
+    {ns:'', owner:'tc', name:'kcy', argc:2, rva:0x8a9ce0, result:'System.Void'},
+    {ns:'TaskbarHero.UI', owner:'StageBox', name:'ykh', argc:1, rva:0xd0d820, result:'System.Void'},
+    {ns:'', owner:'xy', name:'mbw', argc:0, rva:0x978db0, result:'System.Boolean'}
 ];
-var TBH_NEW_MOVE_REQUEST = {rva:0x9f71e0, className:'tc', methodName:'kcx', argCount:2};
-var TBH_NEW_DEPOSIT_ALL = {rva:0x9fa3b0, className:'tc', methodName:'kdn', argCount:2};
+var TBH_NEW_MOVE_REQUEST = {rva:0x8a9ce0, className:'tc', methodName:'kcy', argCount:2};
+var TBH_NEW_DEPOSIT_ALL = {rva:0x8ad580, className:'tc', methodName:'kdo', argCount:2};
 // 新版魔方接口（Cube 全是静态方法），按声明顺序和签名逐个核对过
 var TBH_NEW_SYNTHESIS = {
-    selectRecipe: { rva: 0xa70bf0, methodName: 'lhl', argCount: 1 },
-    selectSpecificRecipe: { rva: 0xa70e80, methodName: 'lhm', argCount: 1 },
-    selectSynthesisType: { rva: 0xa6f000, methodName: 'lgs', argCount: 1 },
-    reset: { rva: 0xa83f70, methodName: 'lmf', argCount: 0 },
-    addSlot: { rva: 0xa7a700, methodName: 'lkb', argCount: 2 },
-    executeBackend: { rva: 0xa7d460, methodName: 'lkn', argCount: 0 },
-    triggerRecipe: { rva: 0xa75bb0, methodName: 'liv', argCount: 1 },
-    refreshRecipe: { rva: 0xa726c0, methodName: 'lhx', argCount: 1 },
-    busy: { rva: 0xa6add0, methodName: 'leo', argCount: 0 },
-    getSlotList: { rva: 0xa6ad30, methodName: 'lem', argCount: 0 },
-    getSlotUid: { rva: 0xbcd140, namespace: 'TaskbarHero', className: 'CubeInData', methodName: 'nmg', argCount: 0 },
-    getSlotItem: { rva: 0xa7a9a0, methodName: 'lkc', argCount: 2 },
-    getItemUid: { rva: 0xb06210, className: 'xo', methodName: 'lvn', argCount: 0 },
-    getItemTier: { rva: 0xb063e0, className: 'xo', methodName: 'lvy', argCount: 0 }
+    selectRecipe: { rva: 0x8fe8d0, methodName: 'lhm', argCount: 1 },
+    selectSpecificRecipe: { rva: 0x8feb60, methodName: 'lhn', argCount: 1 },
+    selectSynthesisType: { rva: 0x8fcce0, methodName: 'lgt', argCount: 1 },
+    reset: { rva: 0x911c50, methodName: 'lmg', argCount: 0 },
+    addSlot: { rva: 0x9083e0, methodName: 'lkc', argCount: 2 },
+    executeBackend: { rva: 0x90b140, methodName: 'lko', argCount: 0 },
+    triggerRecipe: { rva: 0x903890, methodName: 'liw', argCount: 1 },
+    refreshRecipe: { rva: 0x9003a0, methodName: 'lhy', argCount: 1 },
+    busy: { rva: 0x8f8ab0, methodName: 'lep', argCount: 0 },
+    getSlotList: { rva: 0x8f8a10, methodName: 'len', argCount: 0 },
+    getSlotUid: { rva: 0x9a0e40, namespace: 'TaskbarHero', className: 'CubeInData', methodName: 'nmi', argCount: 0 },
+    getSlotItem: { rva: 0x908680, methodName: 'lkd', argCount: 2 },
+    getItemUid: { rva: 0x941e80, className: 'xo', methodName: 'lvo', argCount: 0 },
+    getItemTier: { rva: 0x942050, className: 'xo', methodName: 'lvz', argCount: 0 }
 };
 var g_tbhSynthesisRowsApplied = false;
 function tbhApplyNewSynthesisRows() {
@@ -1892,8 +1893,9 @@ function tbhWrapTrigger(triggerRecipe) {
     var raw = new NativeFunction(triggerRecipe.ptr, 'uint8', ['int', 'pointer']);
     return function (mi) { raw(0, mi); };
 }
-// 新版污染值：PlaguelandsController.bwtm(yf) +0x10 是 ObscuredLong，用游戏自己的解密函数读
-var TBH_NEW_OBSCURED_LONG_DECRYPT = 0x78d9b0;
+// 新版污染值：PlaguelandsController.bwul(yf) +0x10 是 ObscuredLong，用游戏自己的解密函数读
+// （ACTk ObscuredLong.op_Implicit(ObscuredLong):Int64）
+var TBH_NEW_OBSCURED_LONG_DECRYPT = 0x7520e0;
 // 新版：魔方窗口是否开着（只用 Unity 自带接口，按名字找，不校验 RVA）
 var g_tbhUnityGo = null;
 function tbhUnityGo() {
@@ -2004,18 +2006,18 @@ def patch_new_build(src):
     rep("        var method = resolveCubeBridgeMethod(LITE_STASH_PAGES);\n"
         "        verifyManagedMethodShape('Stash.lau', method, 'System.Int32', []);",
         "        var method = resolveCubeBridgeMethod(tbhNewBuild()\n"
-        "            ? { rva: 0xbd3480, className: 'Stash', methodName: 'nhw', argCount: 0 } : LITE_STASH_PAGES);\n"
+        "            ? { rva: 0x9a7180, className: 'Stash', methodName: 'nhy', argCount: 0 } : LITE_STASH_PAGES);\n"
         "        verifyManagedMethodShape('Stash.lau', method, 'System.Int32', []);")
-    # 材料箱开关 wb.kbz -> xy.mbu（新版有同签名的假方法，按地址核对）
+    # 材料箱开关 wb.kbz -> xy.mbw（新版有同签名的假方法，按地址核对）
     rep("    var wb = findClassByEnumeratedName('', 'wb');\n"
         "    if (isBadPtr(wb)) throw new Error('材料箱管理类未找到');\n"
         "    var mi = il2cpp.classGetMethod(wb, Memory.allocUtf8String('kbz'), 0);\n"
         "    if (isBadPtr(mi)) throw new Error('材料箱开关接口未找到');",
         "    var wb = findClassByEnumeratedName('', tbhNewBuild() ? 'xy' : 'wb');\n"
         "    if (isBadPtr(wb)) throw new Error('材料箱管理类未找到');\n"
-        "    var mi = il2cpp.classGetMethod(wb, Memory.allocUtf8String(tbhNewBuild() ? 'mbu' : 'kbz'), 0);\n"
+        "    var mi = il2cpp.classGetMethod(wb, Memory.allocUtf8String(tbhNewBuild() ? 'mbw' : 'kbz'), 0);\n"
         "    if (isBadPtr(mi)) throw new Error('材料箱开关接口未找到');\n"
-        "    if (tbhNewBuild() && !methodPtr(mi).equals(B.add(0xb376c0))) throw new Error('材料箱开关接口地址不对');")
+        "    if (tbhNewBuild() && !methodPtr(mi).equals(B.add(0x978db0))) throw new Error('材料箱开关接口地址不对');")
     # ===== 合成（魔方）=====
     rep("    if (g_synthesisBridgeResolved) return g_synthesisBridgeResolved;\n    var profile = synthesisBridgeProfile();",
         "    if (g_synthesisBridgeResolved) return g_synthesisBridgeResolved;\n    tbhApplyNewSynthesisRows();\n    var profile = synthesisBridgeProfile();")
@@ -2043,16 +2045,16 @@ def patch_new_build(src):
         "runtimeClassFields(il2cpp.objectGetClass(subRecipe)).fields[tbhName('blby')];")
     # ===== 腐蚀 =====
     rep("    bridge.busy = method('', 'Cube', 'jix', 0x962470, 'bool', ['pointer']);",
-        "    bridge.busy = tbhNewBuild() ? method('', 'Cube', 'leo', 0xa6add0, 'bool', ['pointer']) :\n"
+        "    bridge.busy = tbhNewBuild() ? method('', 'Cube', 'lep', 0x8f8ab0, 'bool', ['pointer']) :\n"
         "        method('', 'Cube', 'jix', 0x962470, 'bool', ['pointer']);")
-    rep("'CorrosionFunctionResult', 'Initialize', 0xaaafd0,", "'CorrosionFunctionResult', 'Initialize', tbhNewBuild() ? 0xc398b0 : 0xaaafd0,")
-    rep("'CorrosionFunctionResult', 'get_IsSuccess', 0xaab660,", "'CorrosionFunctionResult', 'get_IsSuccess', tbhNewBuild() ? 0xc39f40 : 0xaab660,")
-    rep("'CorrosionFunctionResult', 'get_Error', 0xaaac80,", "'CorrosionFunctionResult', 'get_Error', tbhNewBuild() ? 0xc1de70 : 0xaaac80,")
-    rep("'CorrosionFunctionResult', 'get_PollutionValue', 0xaab690,", "'CorrosionFunctionResult', 'get_PollutionValue', tbhNewBuild() ? 0x858890 : 0xaab690,")
+    rep("'CorrosionFunctionResult', 'Initialize', 0xaaafd0,", "'CorrosionFunctionResult', 'Initialize', tbhNewBuild() ? 0x9f40f0 : 0xaaafd0,")
+    rep("'CorrosionFunctionResult', 'get_IsSuccess', 0xaab660,", "'CorrosionFunctionResult', 'get_IsSuccess', tbhNewBuild() ? 0x9f4780 : 0xaab660,")
+    rep("'CorrosionFunctionResult', 'get_Error', 0xaaac80,", "'CorrosionFunctionResult', 'get_Error', tbhNewBuild() ? 0x9ba850 : 0xaaac80,")
+    rep("'CorrosionFunctionResult', 'get_PollutionValue', 0xaab690,", "'CorrosionFunctionResult', 'get_PollutionValue', tbhNewBuild() ? 0x7ba4e0 : 0xaab690,")
     rep("    bridge.progress = method('', 'wh', 'khk', 0xa36230, 'int64', ['pointer', 'pointer']);\n"
         "    bridge.recipeType = method('', 'xp', 'lel', 0xa86a40, 'int', ['pointer', 'pointer']);",
         "    bridge.progress = tbhNewBuild() ? tbhNewPollutionReader() : method('', 'wh', 'khk', 0xa36230, 'int64', ['pointer', 'pointer']);\n"
-        "    bridge.recipeType = tbhNewBuild() ? method('', 'zu', 'nlr', 0xbe19f0, 'int', ['pointer', 'pointer']) :\n"
+        "    bridge.recipeType = tbhNewBuild() ? method('', 'zu', 'nlt', 0x9ad9b0, 'int', ['pointer', 'pointer']) :\n"
         "        method('', 'xp', 'lel', 0xa86a40, 'int', ['pointer', 'pointer']);")
     rep("    var controllerField = fields.birr;", "    var controllerField = fields[tbhName('birr')];")
     rep("    var progressField = controllerFields.biry;", "    var progressField = controllerFields[tbhName('biry')];")
@@ -2099,7 +2101,7 @@ def patch_new_build(src):
         "    if (tbhNewBuild()) Object.keys(TBH_NEW_STAGE).forEach(function (k) { AUTO_BOSS_STAGE_BRIDGE_CURRENT[k] = TBH_NEW_STAGE[k]; });\n"
         "    if (synthesisBridgeProfile() === SYNTHESIS_BRIDGE_CURRENT) {")
     rep("    var row = resolveCubeBridgeMethod({className:'xi', methodName:'kvw', argCount:3, rva:0xa4f080});",
-        "    var row = resolveCubeBridgeMethod(tbhNewBuild() ? {className:'zn', methodName:'ncg', argCount:3, rva:0xb897b0} :\n"
+        "    var row = resolveCubeBridgeMethod(tbhNewBuild() ? {className:'zn', methodName:'nci', argCount:3, rva:0x996270} :\n"
         "        {className:'xi', methodName:'kvw', argCount:3, rva:0xa4f080});")
     rep("            params[2] !== 'System.Boolean' || resultType !== 'System.Void') {",
         "            params[2] !== 'System.Boolean' || resultType !== (tbhNewBuild() ? 'Cysharp.Threading.Tasks.UniTaskVoid' : 'System.Void')) {")
@@ -2111,18 +2113,18 @@ def patch_new_build(src):
 
     # StageNode：手动选关 iko -> jtd，入场回调 iku -> jte
     rep("        methodName: 'iko', argCount: 0, rva: 0x8fe860});",
-        "        methodName: tbhName('iko'), argCount: 0, rva: tbhNewBuild() ? 0x9e0f60 : 0x8fe860});")
+        "        methodName: tbhName('iko'), argCount: 0, rva: tbhNewBuild() ? 0xf6a2b0 : 0x8fe860});")
     rep("findMethodInfo('TaskbarHero', 'StageNode', 'iku', 1);", "findMethodInfo('TaskbarHero', 'StageNode', tbhName('iku'), 1);")
     rep("cstr(il2cpp.methodGetName(currentCallbackMethod)) !== 'iku' ||", "cstr(il2cpp.methodGetName(currentCallbackMethod)) !== tbhName('iku') ||")
 
-    # 新版 StageManager 不再持有当前关卡缓存，改读 zn.bxdg。2026-12-20 实测：人在瘟疫 20 层时 bxdg 就是那一关，
-    # 而 bxde 是“正要去的关卡”，进去后变回 -1；原先读 bxde，人在瘟疫也当成在普通图，反复去点传送门、等到超时
+    # 新版 StageManager 不再持有当前关卡缓存，改读 zn 的当前关卡字段（12-17 版叫 bxdg，12-21 版叫 bxef）。2026-12-20 实测：人在瘟疫 20 层时它就是那一关，
+    # 而前一个字段是“正要去的关卡”，进去后变回 -1；原先读那个，人在瘟疫也当成在普通图，反复去点传送门、等到超时
     rep("function activeStageManagerStageInfo() {\n    if (synthesisBridgeProfile() !== SYNTHESIS_BRIDGE_CURRENT) return null;\n",
         "function activeStageManagerStageInfo() {\n    if (synthesisBridgeProfile() !== SYNTHESIS_BRIDGE_CURRENT) return null;\n"
         "    if (tbhNewBuild()) {\n"
         "        var tbhStage = null;\n"
         "        try { tbhStage = readAutoBossStageInfo(currentStageCachePointer()); } catch (e) {}\n"
-        "        if (tbhStage) tbhStage.mapSource = 'zn.bxdg';\n"
+        "        if (tbhStage) tbhStage.mapSource = 'zn.' + tbhName('bizp');\n"
         "        return tbhStage;\n"
         "    }\n")
 

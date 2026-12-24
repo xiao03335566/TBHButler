@@ -22,3 +22,6 @@ dist/
 *.spec
 __pycache__/
 .pytest_cache/
+
+# 从游戏里导出的类表（含游戏的类名和地址，不放进仓库）
+maps/
