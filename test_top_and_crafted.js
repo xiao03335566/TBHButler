@@ -3,7 +3,7 @@
 const test = require('node:test'), assert = require('node:assert'), fs = require('fs'), vm = require('vm'), path = require('path');
 const src = fs.readFileSync(path.join(__dirname, 'tbh_butler.js'), 'utf8');
 const start = src.indexOf('// ==== TBH Butler: 80 和 90 级一起合成 ====');
-const section = src.slice(start, src.indexOf('// ==== TBH Butler: 蓝色及以下制作材料先制作成装备', start));
+const section = src.slice(start, src.indexOf('// ==== TBH Butler: 改了腐蚀设置马上重新检查 ====', start));
 assert.ok(start > 0);
 const fn = n => { const at = src.indexOf('\nfunction ' + n + '('); assert.ok(at > 0, n); return src.slice(at, src.indexOf('\n}\n', at) + 3); };
 const bands = src.slice(src.indexOf('var CURRENT_SYNTHESIS_LEVEL_BANDS'), src.indexOf('function synthesisBridgeProfile'));

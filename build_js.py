@@ -1193,6 +1193,44 @@ startLoop = function (configJson) {
     return liteCraftedStartLoop.apply(this, arguments);
 };
 
+// ==== TBH Butler: 改了腐蚀设置马上重新检查 ====
+// 原版只有腐蚀从关到开时才马上检查，改触发线要等到下一次（默认 5 分钟），这段时间状态还是按旧的线写的，日志也没有。
+var g_liteCorrosionSaid = '';
+
+function liteCorrosionRuleText() {
+    var names = { equipment: '装备', accessory: '首饰', material: '材料', relic: '圣物' };
+    return Object.keys(names).filter(function (k) { return (g_corrosionCategoryRules[k] || {}).enabled === true; })
+        .map(function (k) { return names[k] + '到' + gradeZh(g_corrosionCategoryRules[k].maxGrade); }).join('、') || '没勾类别';
+}
+
+var liteCorrosionStartLoop = startLoop;
+startLoop = function () {
+    var result = liteCorrosionStartLoop.apply(this, arguments);
+    g_liteCorrosionSaid = '';
+    if (g_autoCorrosionEnabled) {
+        g_corrosionNextCheckAt = 0;
+        g_corrosionBatchActive = false;   // 正在按旧条件腐蚀的，也重新判断
+        g_corrosionLastResult = '按新设置重新检查';
+    }
+    return result;
+};
+
+// 条件到没到，变了才写一行日志
+var liteCorrosionOrigAllows = corrosionThresholdAllows;
+corrosionThresholdAllows = function (rows) {
+    var before = g_corrosionNextCheckAt, active = g_corrosionBatchActive;
+    var ok = liteCorrosionOrigAllows.apply(this, arguments);
+    if (active || g_corrosionNextCheckAt === before) return ok;
+    var s = g_corrosionThresholdState, say = ok ? 'yes' : 'no';
+    if (say === g_liteCorrosionSaid) return ok;
+    g_liteCorrosionSaid = say;
+    corrosionLog((ok ? '条件到了，开始腐蚀' : '条件没到，先不腐蚀') + '：' + liteCorrosionRuleText() +
+        '；污染度 ' + (s.pollution >= 0 ? s.pollution : '没读到') + '（低于 ' + s.pollutionThreshold + ' 腐蚀），仓库占用 ' +
+        s.warehousePercent.toFixed(0) + '%（达到 ' + s.warehouseThresholdPercent + '% 腐蚀），能腐蚀的有 ' +
+        (rows || []).filter(function (row) { return corrosionCandidate(row); }).length + ' 件。');
+    return ok;
+};
+
 // ==== TBH Butler: 蓝色及以下制作材料先制作成装备，成品交给腐蚀 ====
 // 魔方“制作”配方（ERecipeType.CRAFTING=2）按档位用矿石/锭做一件随机装备：
 // 1 档木材/皮革，2 档石头/铜块，3-4 档青铜锭/铁锭，5 档银锭/金锭……每档还要金币和等级。
@@ -2981,6 +3019,8 @@ def patch(src):
     rep("if (g_sameLevelSynthesis && level !== Number(batch.level || 0)) return", "if (g_sameLevelSynthesis && !liteSameLevel(level, batch)) return")
     rep("if (g_sameLevelSynthesis && selectedLevel !== Number(batch.level || 0)) {", "if (g_sameLevelSynthesis && !liteSameLevel(selectedLevel, batch)) {")
     rep("(g_sameLevelSynthesis && Number(selected.level || 0) !== Number(batch.level || 0))", "(g_sameLevelSynthesis && !liteSameLevel(selected.level, batch))")
+    # 开始时那行日志按类别写腐蚀范围，原版写的是没在用的统一品级
+    rep("gradeZh(g_corrosionMaxGrade) + '及以下，'", "liteCorrosionRuleText() + '，'")
     rep("    batch.items = item.selectedItems.slice(0, g_threshold);\n",
         "    batch.items = item.selectedItems.slice(0, g_threshold);\n"
         "    if (batch.levelKey === LITE_TOP.key && liteTopHighs(batch.items) < LITE_TOP.need) {\n"
