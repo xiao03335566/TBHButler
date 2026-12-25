@@ -10,6 +10,8 @@ TaskBarHero（TBH: Task Bar Hero）的 Windows 挂机助手，自动合成、存
 > 游戏内脚本的主体来自原项目；界面、防卡补丁、保护规则和测试是我写的。在这里提供打包好的 exe。
 > 这是独立维护的版本，不是原作者的官方版本，用这个版本遇到的问题请在本仓库提 issue，别去找原作者。来源和许可见 [NOTICE.md](NOTICE.md)。
 
+![下载量](https://img.shields.io/github/downloads/xiao03335566/TBHButler/total?label=下载量)
+
 ## ⚠️ 使用风险，先看这里
 
 **账号风险。** 这是第三方自动化工具，会用 [Frida](https://frida.re/) 把脚本注入游戏进程，并调用游戏自己的函数。它不改伤害、掉率这类数值，但这不等于安全：
