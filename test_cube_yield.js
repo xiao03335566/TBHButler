@@ -4,7 +4,7 @@ const test = require('node:test'), assert = require('node:assert'), fs = require
 const src = fs.readFileSync(path.join(__dirname, 'tbh_butler.js'), 'utf8');
 const start = src.indexOf('// ==== TBH Butler: 魔方窗口开着时脚本让开 ====');
 assert.ok(start > 0);
-const section = src.slice(start);
+const section = src.slice(start, src.indexOf('// ==== TBH Butler: 公会祭坛 ====', start));
 function realFunction(name) {
     const at = src.indexOf('\nfunction ' + name + '(');
     return src.slice(at, src.indexOf('\n}\n', at) + 3);

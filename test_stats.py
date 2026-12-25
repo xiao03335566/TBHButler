@@ -60,3 +60,25 @@ def test_craft_setting_reaches_script(on, difficulty, want):
 ])
 def test_material_text(own, want):
     assert tbh_butler.stone_material_text(own, 3).endswith(want)
+
+
+@pytest.mark.parametrize('cfg,want', [({}, (True, 90)), ({'guildAltar': False}, (False, 90)),
+                                      ({'guildAltarIntervalMinutes': 5}, (True, 30)), ({'guildAltarIntervalMinutes': 9999}, (True, 720))])
+def test_altar_setting_reaches_script(cfg, want):
+    out = tbh_butler.runtime_config(dict(tbh_butler.DEFAULTS, **cfg))
+    assert (out['liteAltar'], out['liteAltarIntervalMinutes']) == want
+
+
+@pytest.mark.parametrize('cfg,want', [({}, True), ({'guildAltarFight': False}, False), ({'guildAltar': False}, False)])
+def test_altar_fight_setting_reaches_script(cfg, want):
+    out = tbh_butler.runtime_config(dict(tbh_butler.DEFAULTS, **cfg))
+    assert out['liteAltarFight'] is want
+    # 改战斗数值的功能必须一直是关的，不能拿去打公会 Boss
+    assert not (out['instantKill'] or out['godMode'] or out['waveLock'])
+
+
+def test_altar_channel_is_logged():
+    """祭坛的日志频道要在白名单里，不然日志里看不到（1.0.11 开发时漏过祭坛）。"""
+    src = open(tbh_butler.os.path.join(tbh_butler.os.path.dirname(tbh_butler.__file__), 'tbh_butler.js'), encoding='utf-8').read()
+    altar = "channelLog('公会祭坛'"
+    assert altar in src and '[公会祭坛]' in tbh_butler.LOG_CHANNELS

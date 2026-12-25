@@ -19,7 +19,7 @@ import frida
 import steam_cloud
 
 APP_NAME = 'TBH小管家'
-VERSION = '1.0.9'
+VERSION = '1.0.13'
 CREDIT = '基于 buguniaoOVO/TBHHelper（TBH助手，by 阿丸AWan）二次开发'
 GAME_EXE = 'taskbarhero.exe'
 STEAM_APP_ID = '3678970'  # TaskbarHero 的 Steam 编号
@@ -69,6 +69,9 @@ DEFAULTS = {
     'craftFrozenOrb': True,
     'craftAbundance': True,
     'craftAbundanceDifficulty': 3,
+    'guildAltar': True,
+    'guildAltarIntervalMinutes': 90,
+    'guildAltarFight': True,
     'corrosionCategoryRules': {
         'equipment': {'enabled': True, 'maxGrade': 6},
         'accessory': {'enabled': True, 'maxGrade': 4},
@@ -273,6 +276,10 @@ def runtime_config(cfg, trade_state=None):
     if out['liteCraftOrb']:
         out['synthesisIgnoreItemIds'] = sorted(set(out['synthesisIgnoreItemIds']) | set(FROZEN_ORB_KEYS))
     out['liteCraftStone'] = max(0, min(3, int(cfg.get('craftAbundanceDifficulty', 3)))) if cfg.get('craftAbundance', True) else -1
+    # 公会祭坛：隔一段时间看一次，没打过的 Boss 带助战去打，封印到期 1 分钟后领奖
+    out['liteAltar'] = bool(cfg.get('guildAltar', True))
+    out['liteAltarFight'] = out['liteAltar'] and bool(cfg.get('guildAltarFight', True))
+    out['liteAltarIntervalMinutes'] = max(30, min(720, int(cfg.get('guildAltarIntervalMinutes', 90))))
     out['normalStageKey'] = ((int(cfg.get('normalDifficulty', 3)) + 1) * 1000 +
                              int(cfg.get('normalAct', 3)) * 100 + int(cfg.get('normalStage', 9)))
     # 交易船：一次检查放一件，按价格从高到低；不设价格上限
@@ -744,7 +751,7 @@ class TradeState:
             self._save()
 
 
-LOG_CHANNELS = ('[自动合成]', '[自动存仓]', '[自动腐蚀]', '[自动开箱]', '[自动地图]', '[自动周期]', '[自动交易船]', '[自动制作]')
+LOG_CHANNELS = ('[自动合成]', '[自动存仓]', '[自动腐蚀]', '[自动开箱]', '[自动地图]', '[自动周期]', '[自动交易船]', '[自动制作]', '[公会祭坛]')
 LOG_KEYWORDS = ('合成', '存仓', '腐蚀', '开箱', '失败', '错误', '不可用', '等待游戏登录')
 SYNTH_PAUSE_RESTART_SECONDS = 600
 # 服务器错误提示：没有确认按钮的（游戏已停住）等 60 秒，有按钮但点了还在的等 120 秒，然后重启游戏
@@ -1371,8 +1378,10 @@ class App(tk.Tk):
         self.synth_hint = ttk.Label(syn, text='', foreground='#a05a00', wraplength=760)
         self.synth_hint.grid(row=3, column=0, columnspan=6, sticky='w', **pad)
 
-        dep = ttk.LabelFrame(root, text='自动存仓')
-        dep.pack(fill='x', **pad)
+        row = ttk.Frame(root)
+        row.pack(fill='x')
+        dep = ttk.LabelFrame(row, text='自动存仓')
+        dep.pack(side='left', fill='both', expand=True, **pad)
         self.check(dep, 'autoDepositUnsynthable', '启用').grid(row=0, column=0, sticky='w', **pad)
         self.check(dep, 'autoDepositAllItems', '背包全部物品都存（不勾只存不能合成的）').grid(row=0, column=1, columnspan=3, sticky='w', **pad)
         ttk.Label(dep, text='每隔（分钟）').grid(row=1, column=0, sticky='e', **pad)
@@ -1380,6 +1389,14 @@ class App(tk.Tk):
         ttk.Label(dep, text='背包满了会立即存，不等间隔。').grid(row=1, column=2, columnspan=2, sticky='w', **pad)
         self.check(dep, 'materialStashFirst', '材料先放材料箱（同游戏里材料箱页的“仓库 < 背包”，需勾“全部物品都存”）').grid(
             row=2, column=0, columnspan=4, sticky='w', **pad)
+
+        altar = ttk.LabelFrame(row, text='公会祭坛')
+        altar.pack(side='left', fill='both', **pad)
+        self.check(altar, 'guildAltar', '定时看 Boss，到领奖时间 1 分钟后自动领').grid(row=0, column=0, columnspan=3, sticky='w', **pad)
+        ttk.Label(altar, text='每隔（分钟，30–720）').grid(row=1, column=0, sticky='e', **pad)
+        self.spin(altar, 'guildAltarIntervalMinutes', 30, 720, 5).grid(row=1, column=1, sticky='w', **pad)
+        ttk.Label(altar, text='看一次').grid(row=1, column=2, sticky='w')
+        self.check(altar, 'guildAltarFight', '没打过的 Boss 自动去打，带公会助战').grid(row=2, column=0, columnspan=3, sticky='w', **pad)
 
         cor = ttk.LabelFrame(root, text='自动腐蚀')
         cor.pack(fill='x', **pad)
@@ -1743,6 +1760,9 @@ class App(tk.Tk):
                 STAGE_DIFFICULTIES[cfg['craftAbundanceDifficulty']], STONE_SHARD_NEED[cfg['craftAbundanceDifficulty']]))
         if cfg.get('autoCraft'):
             self.logger('制作：%s及以下的矿石、锭先做成装备再腐蚀（这些材料不合成、不进材料箱）' % GRADES[cfg['craftMaxGrade']])
+        if cfg.get('guildAltar'):
+            self.logger('公会祭坛：每 %d 分钟看一次，%s，到领奖时间 1 分钟后自动领' % (
+                runtime_config(cfg)['liteAltarIntervalMinutes'], '没打过的 Boss 自动去打，带公会助战' if cfg.get('guildAltarFight') else 'Boss 自己打'))
 
     def on_stop(self):
         self.ctl.cmds.put(('stop', None))
@@ -1801,7 +1821,7 @@ class App(tk.Tk):
                 rows.append('  合成已暂停：%s' % syn['paused'])
             ms = s.get('materialStash') or {}
             for label, part in (('合成', syn), ('存仓', dep), ('材料箱', ms), ('腐蚀', cor), ('开箱', box), ('地图', plague),
-                                ('交易船', trade), ('制作', craft)):
+                                ('交易船', trade), ('制作', craft), ('祭坛', s.get('altar') or {})):
                 if part.get('last'):
                     rows.append('  %s：%s' % (label, part['last']))
         if not rows:

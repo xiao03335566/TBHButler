@@ -15,7 +15,7 @@ const RECIPES = [
 ];
 
 function world(cfg) {
-    const w = { rows: [], added: [], logs: [], result: 0, triggered: 0, events: [], selected: '', type: -1 };
+    const w = { rows: [], added: [], logs: [], result: 0, triggered: 0, events: [], selected: '', type: -1, slots: 9 };
     const fn = f => ({ fn: f, mi: 0 });
     const c = vm.createContext({
         w, rpc: { exports: {} }, emit: (k, p) => w.events.push([k, p]), g_running: true, g_corrosionPending: null, g_lastPlacedRows: null, E_ADD_CUBE_RESULT_NAMES: {}, g_queue: [],
@@ -23,11 +23,13 @@ function world(cfg) {
         automationCycleBusy: () => false, runAutoPass() {}, runAutomationCyclePass: () => 1, startLoop() {}, liteSynthesisBusy: () => false,
         sameNativePointer: (a, b) => a === b,
         resolveSynthesisBridge: () => ({ current: true, busy: fn(() => 0), reset: fn(() => { w.added = []; }),
-            selectSpecificRecipe: fn(xp => { w.selected = xp; return 1; }), triggerRecipe: fn(() => { w.triggered++; }) }),
+            selectSpecificRecipe: fn(xp => { const changed = w.selected !== xp; w.selected = xp; return changed ? 1 : 0; }), triggerRecipe: fn(() => { w.triggered++; }) }),
     });
     vm.runInContext(src.slice(start, end), c);
     vm.runInContext(`liteCraftCube = () => ({ setType: { fn: t => { w.type = t; } }, getType: { fn: () => w.type },
-        addQty: { fn: (slot, index, n) => { w.added.push([slot, index, n]); return typeof w.result === 'function' ? w.result(slot) : w.result; } } });
+        addOne: { fn: (slot, index) => { const r = typeof w.result === 'function' ? w.result(slot) : w.result;
+            if (!r && w.added.length < w.slots) w.added.push([slot, index]); return r; } } });
+        readCubeSlotUids = () => w.added.map((a, i) => 's' + i);
         liteCraftStatic = () => w.selected;`, c);
     c.startLoop(JSON.stringify(cfg));
     c.g_liteCraft.recipes = RECIPES;
@@ -73,7 +75,7 @@ test('材料箱：传物品编号；背包里有就先用背包的', () => {
     const w = world(ON);
     w.have([LEATHER, '材料仓库', 7, 5], [COPPER, '材料仓库', 8, 5], [COPPER, '背包', 3, 1]);
     w.c.liteProcessCraft(w.c.liteCraftPlan(w.rows));
-    assert.deepEqual(w.added.map(a => [...a]), [[6, LEATHER, 1], [1, 3, 1]]);
+    assert.deepEqual(w.added.map(a => [...a]), [[6, LEATHER], [1, 3]]);
     assert.deepEqual([w.selected, w.type, w.triggered], ['r2', 1, 1]);
     assert.ok(w.logs.at(-1).includes('Lv.10~20 副武器（皮革×1、铜块×1'));
 });
@@ -102,9 +104,26 @@ test('丰饶灵魂石：材料箱里的按物品编号放，选第 8 类，不�
     const w = world(STONE);
     w.have([EMPTY, '材料仓库', 3, 12], [SHARD, '材料仓库', 4, 7]);
     w.c.liteProcessCraft(w.c.liteCraftPlan(w.rows));
-    assert.deepEqual(w.added.map(a => [...a]), [[6, EMPTY, 1], [6, SHARD, 5]]);
+    assert.deepEqual(w.added.map(a => [...a]), [[6, EMPTY], ...Array(5).fill([6, SHARD])]);
     assert.deepEqual([w.selected, w.type, w.triggered], ['r7', 8, 1]);
     assert.ok(w.logs.at(-1).includes('丰饶灵魂石 - 折磨（空灵魂石×1、灵魂石碎片×5，20000 金币）'));
+});
+
+test('丰饶灵魂石：每格只放 1 个，没放齐就清空、不提交', () => {
+    const w = world(STONE);
+    w.slots = 2;   // 以前只调一次，5 个碎片只进去 1 个，游戏也回“成功”
+    w.have([EMPTY, '材料仓库', 3, 12], [SHARD, '材料仓库', 4, 7]);
+    w.c.liteProcessCraft(w.c.liteCraftPlan(w.rows));
+    assert.deepEqual([w.triggered, w.added.length, w.c.g_liteCraft.pending], [0, 0, null]);
+    assert.ok(w.logs.at(-1).includes('要 6 个，放进 2 个'));
+});
+
+test('魔方已经停在这个配方上：照样能做', () => {
+    const w = world(STONE);
+    w.selected = 'r7';
+    w.have([EMPTY, '材料仓库', 3, 12], [SHARD, '材料仓库', 4, 7]);
+    w.c.liteProcessCraft(w.c.liteCraftPlan(w.rows));
+    assert.equal(w.triggered, 1);
 });
 
 test('丰饶灵魂石：碎片不够、没开、难度不对、锁住都不做', () => {
