@@ -10,7 +10,7 @@ const SHARD = 191101, EMPTY = 191004;
 const RECIPES = [
     { tier: 7, gold: 20000, xp: 'r7', types: { 0: { 142009: 1 }, 8: { 191004: 1, 191101: 5 }, 9: { 191004: 1, 191101: 5 }, 10: { 193002: 8 } } },
     { tier: 5, gold: 5000, xp: 'r5', types: { 0: { 142002: 1 }, 1: { 142001: 1, 142002: 1 }, 2: { 142001: 1 } } },
-    { tier: 2, gold: 500, xp: 'r2', types: { 0: { 140004: 1 }, 1: { 140003: 1, 140004: 1 }, 2: { 140002: 1 } } },
+    { tier: 2, gold: 500, xp: 'r2', types: { 0: { 140004: 1 }, 1: { 140003: 1, 140004: 1 }, 2: { 140002: 1 }, 5: { 140002: 1 } } },
     { tier: 1, gold: 100, xp: 'r1', types: { 0: { 140003: 1 }, 1: { 140003: 1, 140004: 1 }, 2: { 140001: 1 } } },
 ];
 
@@ -18,7 +18,7 @@ function world(cfg) {
     const w = { rows: [], added: [], logs: [], result: 0, triggered: 0, events: [], selected: '', type: -1, slots: 9 };
     const fn = f => ({ fn: f, mi: 0 });
     const c = vm.createContext({
-        w, rpc: { exports: {} }, emit: (k, p) => w.events.push([k, p]), g_running: true, g_corrosionPending: null, g_lastPlacedRows: null, E_ADD_CUBE_RESULT_NAMES: {}, g_queue: [],
+        w, crafted: [], liteCraftedRemember: u => c.crafted.push(u), rpc: { exports: {} }, emit: (k, p) => w.events.push([k, p]), g_running: true, g_corrosionPending: null, g_lastPlacedRows: null, E_ADD_CUBE_RESULT_NAMES: {}, g_queue: [],
         channelLog: (k, s) => w.logs.push(s), chineseError: e => e.message, scanInventory: () => w.rows,
         automationCycleBusy: () => false, runAutoPass() {}, runAutomationCyclePass: () => 1, startLoop() {}, liteSynthesisBusy: () => false,
         sameNativePointer: (a, b) => a === b,
@@ -53,7 +53,7 @@ test('只有其中一种：留着，不拿去做主武器；别的材料照常�
         w.have([key, '背包', 0, 50]);
         assert.equal(w.plan(), null);
         w.have([key, '背包', 0, 50], [140002, '背包', 1, 1]);
-        assert.deepEqual([...w.plan()], [2, 2]);
+        assert.deepEqual([...w.plan()], [2, 5]);   // 石头默认做鞋子
     }
 });
 
@@ -80,7 +80,33 @@ test('材料箱：传物品编号；背包里有就先用背包的', () => {
     assert.ok(w.logs.at(-1).includes('Lv.10~20 副武器（皮革×1、铜块×1'));
 });
 
-test('材料箱放不进：以后只用背包和仓库，不耽误这一档', () => {
+test('矿石、锭在材料箱里也做；背包里有就先用背包的；品级超过上限的不动', () => {
+    const w = world(ON);
+    w.have([142001, '材料仓库', 85, 5]);
+    w.c.liteProcessCraft(w.c.liteCraftPlan(w.rows));
+    assert.deepEqual(w.added.map(a => [...a]), [[6, 142001]]);
+    assert.deepEqual([w.selected, w.type, w.triggered], ['r5', 2, 1]);
+    const b = world(ON);
+    b.have([142001, '材料仓库', 85, 5], [142001, '背包', 3, 1]);
+    b.c.liteProcessCraft(b.c.liteCraftPlan(b.rows));
+    assert.deepEqual(b.added.map(a => [...a]), [[1, 3]]);
+    b.have([145001, '材料仓库', 91, 3]);
+    assert.equal(b.plan(), null);
+});
+
+test('材料箱放不进矿石：30 分钟内只用背包和仓库的，之后再试', () => {
+    const w = world(ON);
+    w.result = slot => slot === 6 ? 14 : 0;
+    w.have([142001, '材料仓库', 85, 5]);
+    w.c.liteProcessCraft(w.c.liteCraftPlan(w.rows));
+    assert.equal(w.triggered, 0);
+    assert.equal(w.plan(), null);
+    assert.match(w.logs.at(-1), /142001放不进魔方.*30 分钟内/);
+    w.c.g_liteCraft.noStashUntil = Date.now() - 1;
+    assert.deepEqual([...w.plan()], [5, 2]);
+});
+
+test('材料箱放不进：先只用背包和仓库，不耽误这一档', () => {
     const w = world(ON);
     w.result = slot => slot === 6 ? 3 : 0;
     w.have([LEATHER, '材料仓库', 7, 5], [COPPER, '背包', 3, 1]);

@@ -868,7 +868,7 @@ rpc.exports.litematerialprobe = function () {
 // 必须有求购单、最高求购价下限、24 小时成交量下限；灵魂石默认不上船（进瘟疫要用）。
 // 符合上船条件的物品，合成和腐蚀都不碰（并进原版的“合成忽略列表”，腐蚀也认这份名单）。
 var g_liteTrade = { requireBuy: true, minBuyCny: 0, minVolume: 0, protect: true, keepSoulstones: true,
-    demand: {}, baseIgnore: {}, protectedKeys: 0, pushedAt: 0 };
+    demand: {}, values: {}, baseIgnore: {}, protectedKeys: 0, pushedAt: 0 };
 
 function liteIsSoulstoneKey(key) {
     key = Number(key) || 0;
@@ -985,6 +985,7 @@ rpc.exports.litesetmarket = function (payloadJson) {
     try { parsed = JSON.parse(result); } catch (e) {}
     if (parsed.success) {
         g_liteTrade.demand = demand;
+        g_liteTrade.values = payload.values || {};
         g_liteTrade.pushedAt = Date.now();
     }
     liteTradeApplyProtect();
@@ -1037,13 +1038,168 @@ rpc.exports.litetradeview = function () {
     });
 };
 
+// ==== TBH Butler: 80 和 90 级一起合成 ====
+// 游戏“Lv.80~90”这一档收 80 级和 90 级的混着放（2026-12-25 从游戏配方表读到：材料至少第 8 档、平均等级 ≥ 80）。
+// 平均 80 出 80 级 70%、90 级 30%；平均 ≥ 85 反过来；9 件全是 90 必出 90。所以尽量往 90 级凑：
+// 90 级够 9 件就单独合；有 5~8 件时只用刚好 5 件（平均 85.6），其余配 80 级，多出来的 90 级留着；
+// 不到 5 件就不混，混了也还是 30%，白搭进去几件 90 级。80 级自己够 9 件照旧单独合。
+// 原版把 80 级放进 65~80 那一档，出来的只会更低。这一档要魔方 80 级。
+var LITE_TOP = { key: '80+', min: 80, max: 90, tier: 9, cubeLevel: 80, high: 90, need: 5 };
+var g_liteCrossLevel = true;   // 界面上的“跨等级”
+
+// 魔方等级是 Cube 里唯一的静态 ObscuredInt（哈希、密文、密钥），明文 = (密文 - 密钥) ^ 密钥
+function liteCubeLevel() {
+    try {
+        var cube = findClassByEnumeratedName('', 'Cube');
+        var infos = runtimeClassFields(cube).fieldInfos;
+        var names = Object.keys(infos).filter(function (n) {
+            return (il2cpp.fieldGetFlags ? il2cpp.fieldGetFlags(infos[n]) & 0x10 : true) &&
+                /\.ObscuredInt$/.test(cstr(il2cpp.typeGetName(il2cpp.fieldGetType(infos[n]))));
+        });
+        if (names.length !== 1) return 0;
+        var st = Memory.alloc(32);
+        il2cpp.fieldStaticGetValue(infos[names[0]], st);
+        var key = st.add(8).readS32();
+        var level = ((st.add(4).readS32() - key) | 0) ^ key;
+        return level >= 1 && level <= 1000 ? level : 0;
+    } catch (e) { return 0; }
+}
+
+function liteTopLevel(level) { return Number(level) >= LITE_TOP.min && Number(level) <= LITE_TOP.max; }
+
+function liteSameLevel(level, batch) {
+    return batch.levelKey === LITE_TOP.key ? liteTopLevel(level) : Number(level || 0) === Number(batch.level || 0);
+}
+
+function liteTopHighs(items) { return items.filter(function (x) { return Number(x.level) >= LITE_TOP.high; }).length; }
+
+// 同类别、同品级的 80 和 90 级：90 级有 5~8 件、加上 80 级够 9 件，就并成一组
+function liteMergeTopLevels(map, threshold) {
+    if (!g_sameLevelSynthesis || !g_liteCrossLevel) return;
+    var pools = {};
+    Object.keys(map).forEach(function (k) {
+        var g = map[k];
+        if (g.categoryKey === 'material' || !liteTopLevel(g.level)) return;
+        var to = g.categoryKey + '|' + LITE_TOP.key + '|g=' + g.gradeIdentity;
+        (pools[to] = pools[to] || []).push(k);
+    });
+    Object.keys(pools).forEach(function (to) {
+        var items = pools[to].reduce(function (all, k) { return all.concat(map[k].items); }, []);
+        var highs = liteTopHighs(items);
+        if (highs < LITE_TOP.need || highs >= threshold || items.length < threshold || liteCubeLevel() < LITE_TOP.cubeLevel) return;
+        var first = map[pools[to][0]];
+        pools[to].forEach(function (k) {
+            var g = map[k];
+            delete map[k];
+            if (g === first) return;
+            first.count += g.count;
+            Object.keys(g.gradeCounts).forEach(function (n) { first.gradeCounts[n] = (first.gradeCounts[n] || 0) + g.gradeCounts[n]; });
+        });
+        first.items = items;
+        first.levelKey = LITE_TOP.key;
+        map[to] = first;
+    });
+}
+
+// 混合批次放哪 9 件由这里定：90 级只用够数的，其余 80 级；后面是备用的
+var liteTopOrigBatch = synthesisBatchFromGroup;
+synthesisBatchFromGroup = function (g) {
+    if (g.levelKey === LITE_TOP.key) {
+        var high = g.items.filter(function (x) { return Number(x.level) >= LITE_TOP.high; });
+        var low = g.items.filter(function (x) { return Number(x.level) < LITE_TOP.high; });
+        var use = Math.max(LITE_TOP.need, g_threshold - low.length);
+        g.items = high.slice(0, use).concat(low.slice(0, g_threshold - use), high.slice(use), low.slice(g_threshold - use));
+    }
+    return liteTopOrigBatch.apply(this, arguments);
+};
+
+// 游戏的自动填充不管凑几件 90 级，混合批次不用它，直接按上面的顺序一件件放
+var liteTopOrigAutoFill = tryNativeSynthesisAutoFill;
+tryNativeSynthesisAutoFill = function (bridge, item, batch) {
+    if (batch.levelKey !== LITE_TOP.key) return liteTopOrigAutoFill.apply(this, arguments);
+    item.autoFillFailure = '80-90 混合按程序挑的放';
+    return false;
+};
+
+var liteTopOrigRecipeTier = synthesisRecipeTierForLevel;
+synthesisRecipeTierForLevel = function (categoryKey, level) {
+    if (categoryKey !== 'material' && liteTopLevel(level) && liteCubeLevel() >= LITE_TOP.cubeLevel)
+        return { tier: LITE_TOP.tier, min: LITE_TOP.min, max: LITE_TOP.max };
+    return liteTopOrigRecipeTier.apply(this, arguments);
+};
+
+// 65 级的传奇以上装备、首饰不合成，留着让人自己处理（用户 2026-12-25 定的）：合了最高只出 65 级，又很少凑得齐。
+// 身上最高还不到 80 级的人，65 级正是主力，照常合；读不到身上装备时当作不合，合掉了拿不回来。
+var LITE_KEEP = { min: 65, max: 80, grade: 3 };
+var liteKeepOrigGradeRejection = synthesisGradeRejection;
+synthesisGradeRejection = function (row, categoryKey) {
+    var why = liteKeepOrigGradeRejection.apply(this, arguments);
+    if (why || categoryKey === 'material' || !row) return why;
+    var level = Number(row.level) || 0;
+    if (level < LITE_KEEP.min || level >= LITE_KEEP.max || !(Number(row.gradeValue) >= LITE_KEEP.grade)) return why;
+    var worn = liteWornMaxLevel();
+    return worn > 0 && worn < LITE_KEEP.max ? why : '65 级的高品质装备留给玩家自己处理';
+};
+
+// ==== TBH Butler: 自己做的低级装备也腐蚀 ====
+// 制作会出传奇、不朽的低级装备：高于腐蚀品级上限，又凑不齐 9 件同等级的去合成，只会占仓库。
+// 毁了拿不回来，所以每一条都要能确认才动手，缺一样就留着：
+//   是程序自己做出来的（按唯一编号认，不按样子猜）；品级不超过单独设的上限；没上锁；
+//   比身上穿的最高等级低 30 级以上（自己还在低等级时，做出来的可能正好能穿）；
+//   有 24 小时内的市场价，而且低于交易船最低价（不管有没有人求购、成交多少）。
+// 其余保护（穿着的、合成忽略列表、能卖的、腐蚀类别开关）沿用原来的判断。
+var g_liteCrafted = { enabled: false, maxGrade: 4, uids: {}, levelGap: 30 };
+
+function liteCraftedRemember(uid) { if (uid) g_liteCrafted.uids[String(uid)] = true; }
+
+function liteWornMaxLevel() {
+    return Object.keys(g_lastEquippedUids || {}).reduce(function (max, uid) {
+        var info = g_lastRuntimeItemInfoByUid[uid];
+        return Math.max(max, Number(info && info.level) || 0);
+    }, 0);
+}
+
+function liteCraftedJunk(row) {
+    if (!g_liteCrafted.enabled || !row || g_liteCrafted.uids[String(row.uid)] !== true) return false;
+    if (row.categoryKey !== 'equipment' || row.locked !== false || row.gradeValue == null) return false;
+    var grade = Number(row.gradeValue), level = Number(row.level) || 0;
+    if (!(grade >= 0 && grade <= g_liteCrafted.maxGrade)) return false;
+    if (!(level > 0 && level + g_liteCrafted.levelGap <= liteWornMaxLevel())) return false;
+    // values 是在售价和求购价里高的那个，和交易船按哪种价算无关
+    var value = marketPriceIsFresh() ? Number(g_liteTrade.values[String(row.itemKey)]) || 0 : 0;
+    return value > 0 && value + 0.000000001 < g_tradeShipMinPriceCny;
+}
+
+var liteCraftedOrigCandidate = corrosionCandidate;
+corrosionCandidate = function (row) {
+    if (liteCraftedOrigCandidate.apply(this, arguments)) return true;
+    var rule = g_corrosionCategoryRules.equipment;
+    if (!rule || rule.enabled !== true || !(Number(rule.maxGrade) < g_liteCrafted.maxGrade) || !liteCraftedJunk(row)) return false;
+    // 只把品级上限临时放宽，别的保护照样过一遍
+    var keep = rule.maxGrade;
+    rule.maxGrade = g_liteCrafted.maxGrade;
+    try { return liteCraftedOrigCandidate.apply(this, arguments); }
+    finally { rule.maxGrade = keep; }
+};
+
+var liteCraftedStartLoop = startLoop;
+startLoop = function (configJson) {
+    var cfg = {};
+    try { cfg = JSON.parse(configJson || '{}') || {}; } catch (e) {}
+    g_liteCrossLevel = cfg.crossLevelSynthesis !== false;
+    g_liteCrafted.enabled = cfg.liteCorrodeCrafted === true;
+    g_liteCrafted.maxGrade = Math.max(0, Math.min(9, parseInt(cfg.liteCorrodeCraftedMaxGrade, 10) || 0));
+    (cfg.liteCraftedUids || []).forEach(liteCraftedRemember);
+    return liteCraftedStartLoop.apply(this, arguments);
+};
+
 // ==== TBH Butler: 蓝色及以下制作材料先制作成装备，成品交给腐蚀 ====
 // 魔方“制作”配方（ERecipeType.CRAFTING=2）按档位用矿石/锭做一件随机装备：
 // 1 档木材/皮革，2 档石头/铜块，3-4 档青铜锭/铁锭，5 档银锭/金锭……每档还要金币和等级。
 // 2026-12-13 实测：Cube.jkj(档位配方) 选档，Cube.jjt(EItemCraftingType) 选部位，
 // Cube.jmg(来源, 索引, 数量, false) 放材料；材料箱里的东西当时返回“物品无效”
-// （很可能是位置给错了：材料箱要给物品编号，当时给的是第几格，见“自己挑材料合成”）。制作仍只用背包/仓库里的，
-// 所以开着制作时这些材料不进材料箱、不参与合成，留在背包/仓库里给制作用。
+// （位置给错了：材料箱要给物品编号，当时给的是第几格）。1.0.14 起背包、仓库、材料箱里的都用，背包和仓库的优先。
+// 开着制作时这些材料不参与合成，也不主动放进材料箱。
 // 饰品（部位 6）要用宝石，不做。做出来的装备按现有腐蚀规则处理。
 var CRAFT_TYPE_NAMES = ['主武器', '副武器', '头盔', '护甲', '手套', '鞋子', '饰品'];
 // 专做：Lv.10~20 副武器（2 档，皮革×1 + 铜块×1，500 金币）有机会出至宝冰冻法球，能卖钱。
@@ -1053,7 +1209,9 @@ var LITE_ORB = { tier: 2, type: 1, name: 'Lv.10~20 副武器', keys: { 140003: '
 // 下标是难度：普通、噩梦、地狱、折磨。2026-12-20 从游戏配方表读到，材料用量以游戏当时的表为准。
 var LITE_STONE = { type: 8, shard: 191101, empty: 191001, made: [191201, 195201], tiers: [2, 4, 6, 7],
     names: ['普通', '噩梦', '地狱', '折磨'] };
-var g_liteCraft = { enabled: false, general: false, orb: false, stone: -1, noStash: false, maxGrade: 2, queued: false, pending: null, count: 0, last: '',
+// 石头默认做鞋子（用户 2026-12-25 定的），别的锭照旧从主武器往后找第一个材料够的部位
+var LITE_FIRST_TYPE = { 2: 5 };
+var g_liteCraft = { enabled: false, general: false, orb: false, stone: -1, noStashUntil: 0, maxGrade: 2, queued: false, pending: null, count: 0, last: '',
     tierBackoff: {}, nextAt: 0, failStreak: 0, recipes: null };
 
 function liteCraftLog(text) { g_liteCraft.last = text; channelLog('自动制作', text); }
@@ -1142,7 +1300,8 @@ function liteCraftRecipes() {
     return out;
 }
 
-// 可用的制作材料：背包、普通仓库里没锁、没穿、不在等服务器的
+// 可用的制作材料：背包、普通仓库、材料箱里没锁、没穿、不在等服务器的。
+// 材料箱：灵魂石 2026-12-24 起实测能从里面放进魔方；矿石、锭以前不拿，进了材料箱就一直堆着
 function liteCraftStock(rows) {
     var stock = {};
     (rows || []).forEach(function (row) {
@@ -1151,8 +1310,7 @@ function liteCraftStock(rows) {
         (row.sources || []).forEach(function (s) {
             var key = String(row.itemKey);
             var slotType = s.source === '背包' ? 1 : s.source === '仓库' ? 2 :
-                s.source === '材料仓库' && (liteStoneKey(key) ||
-                    g_liteCraft.orb && !g_liteCraft.noStash && LITE_ORB.keys[key]) ? 6 : 0;
+                s.source === '材料仓库' && (liteStoneKey(key) || g_liteCraft.noStashUntil <= Date.now()) ? 6 : 0;
             if (!slotType) return;
             (stock[key] = stock[key] || []).push({ uid: String(row.uid), slotType: slotType, index: s.index | 0,
                 quantity: Math.max(1, parseInt(s.quantity, 10) || 1) });
@@ -1206,7 +1364,10 @@ function liteCraftPlan(rows) {
     for (var r = 0; r < order.length; r++) {
         var recipe = order[r], orbTurn = order !== g_liteCraft.recipes && r === 0;
         if ((g_liteCraft.tierBackoff[recipe.tier] || 0) > now) continue;
-        for (var type = 0; type <= 5; type++) {
+        var types = [0, 1, 2, 3, 4, 5], firstType = LITE_FIRST_TYPE[recipe.tier];
+        if (firstType) types = [firstType].concat(types.filter(function (t) { return t !== firstType; }));
+        for (var t = 0; t < types.length; t++) {
+            var type = types[t];
             if (orbTurn && type !== LITE_ORB.type) continue;
             var need = recipe.types[type];
             if (!need || !Object.keys(need).length) continue;
@@ -1276,6 +1437,7 @@ function liteCraftPass() {
             return { uid: uid, itemKey: row.itemKey, grade: row.grade || '', count: right ? q[uid] - (p.beforeQuantities[uid] || 0) : 0 };
         }).filter(function (m) { return m.count > 0; });
         g_liteCraft.last = '制作' + recipeText + '完成';
+        if (!p.stone) made.forEach(function (m) { liteCraftedRemember(m.uid); });
         emit('lite_craft_done', { tier: p.tier, type: p.type, made: made });
         return;
     }
@@ -1327,9 +1489,9 @@ function liteProcessCraft(item) {
             if (r !== 0) {
                 bridge.reset.fn(bridge.reset.mi);
                 if (pick.slotType === 6 && !item.stone) {
-                    g_liteCraft.noStash = true;
-                    liteCraftLog('材料箱里的' + LITE_ORB.keys[pick.key] + '放不进魔方（' + (E_ADD_CUBE_RESULT_NAMES[r] || ('结果 ' + r)) +
-                        '），以后只用背包和仓库里的。');
+                    g_liteCraft.noStashUntil = Date.now() + 30 * 60000;
+                    liteCraftLog('材料箱里的' + (LITE_ORB.keys[pick.key] || pick.key) + '放不进魔方（' + (E_ADD_CUBE_RESULT_NAMES[r] || ('结果 ' + r)) +
+                        '），30 分钟内只用背包和仓库里的。');
                     return;
                 }
                 liteCraftFail(item.backoff || item.tier, '制作材料放不进魔方：' + (E_ADD_CUBE_RESULT_NAMES[r] || ('结果 ' + r)), 30 * 60000);
@@ -1398,7 +1560,7 @@ startLoop = function (configJson) {
     var stone = parseInt(cfg.liteCraftStone, 10);
     g_liteCraft.stone = stone >= 0 && stone <= 3 ? stone : -1;
     g_liteCraft.enabled = g_liteCraft.general || g_liteCraft.orb || g_liteCraft.stone >= 0;
-    g_liteCraft.noStash = false;
+    g_liteCraft.noStashUntil = 0;
     g_liteCraft.maxGrade = Math.max(0, Math.min(2, parseInt(cfg.liteCraftMaxGrade, 10) || 0));
     if (cfg.liteCraftMaxGrade == null) g_liteCraft.maxGrade = 2;
     g_liteCraft.queued = false;
@@ -2813,6 +2975,19 @@ def patch(src):
     rep("    var warehouseUsed = Math.max(0, Number(counts.stash) || 0);\n    var warehousePercent = warehouseUsed * 100 / STASH_SLOT_COUNT;\n",
         "    var warehouse = liteStashUsage(counts);\n    var warehouseUsed = warehouse.used;\n    var warehousePercent = warehouseUsed * 100 / warehouse.capacity;\n")
     rep("本账号仓库 ' + warehouseUsed + '/' + STASH_SLOT_COUNT + ' 格", "本账号仓库 ' + warehouseUsed + '/' + warehouse.capacity + ' 格", 2)
+    # 80 和 90 级一起合成
+    rep("    var groups = Object.keys(map).map(function (k) {\n        var g = map[k];\n        var gradeNames",
+        "    if (currentBuild) liteMergeTopLevels(map, threshold);\n    var groups = Object.keys(map).map(function (k) {\n        var g = map[k];\n        var gradeNames")
+    rep("if (g_sameLevelSynthesis && level !== Number(batch.level || 0)) return", "if (g_sameLevelSynthesis && !liteSameLevel(level, batch)) return")
+    rep("if (g_sameLevelSynthesis && selectedLevel !== Number(batch.level || 0)) {", "if (g_sameLevelSynthesis && !liteSameLevel(selectedLevel, batch)) {")
+    rep("(g_sameLevelSynthesis && Number(selected.level || 0) !== Number(batch.level || 0))", "(g_sameLevelSynthesis && !liteSameLevel(selected.level, batch))")
+    rep("    batch.items = item.selectedItems.slice(0, g_threshold);\n",
+        "    batch.items = item.selectedItems.slice(0, g_threshold);\n"
+        "    if (batch.levelKey === LITE_TOP.key && liteTopHighs(batch.items) < LITE_TOP.need) {\n"
+        "        finishRecoverableSynthesisBatch(bridge, item, '80-90 混合：放进去的 90 级不到 ' + LITE_TOP.need + ' 件，不合');\n"
+        "        return;\n"
+        "    }\n")
+    rep("label += '/Lv.' + (g.level || g.levelKey);", "label += '/Lv.' + (g.levelKey === LITE_TOP.key ? '80~90' : g.level || g.levelKey);")
     # 8. 主线程队列认识“回普通图”任务
     rep("                    } else if (item.action === 'autoPlagueStageSwitch') {\n"
         "                        processAutoPlagueStageSwitch(item);",

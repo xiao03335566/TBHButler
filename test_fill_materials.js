@@ -33,7 +33,7 @@ function world(stock, opt = {}) {
         boxRecoveryBackpackRow: r => r.sources.some(s => s.source === '背包'), isBadPtr: p => !p, nativeU64Text: String, chineseError: e => e.message,
         g_liteTrade: { protect: true }, marketPriceIsFresh: () => !opt.noPrice,
         readCubeSlotUids: () => w.slots.map(s => s.uid), E_ADD_CUBE_RESULT_NAMES: { 14: '物品无效', 20: '低阶合成受限' }, log: s => w.logs.push(s),
-        tryNativeSynthesisAutoFill(b, item) { item.autoFillFailure = '物品已加入合成忽略列表'; b.reset.fn(); return !!opt.gameFills; },
+        liteSameLevel: (level, batch) => level === batch.level, tryNativeSynthesisAutoFill(b, item) { item.autoFillFailure = '物品已加入合成忽略列表'; b.reset.fn(); return !!opt.gameFills; },
     });
     vm.runInContext(['synthesisGradeIdentity', 'synthesisUnitsForRow', 'materialStackQuantity', 'synthesisSources', 'verifyCubeSlotUids', 'synthesisMinimumGrade',
         'synthesisGradeRejection', 'synthesisLevelMatchesRecipe', 'synthesisAutoFillRowRejection'].map(fn).join('') + section, c);

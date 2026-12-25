@@ -19,7 +19,7 @@ import frida
 import steam_cloud
 
 APP_NAME = 'TBH小管家'
-VERSION = '1.0.13'
+VERSION = '1.0.19'
 CREDIT = '基于 buguniaoOVO/TBHHelper（TBH助手，by 阿丸AWan）二次开发'
 GAME_EXE = 'taskbarhero.exe'
 STEAM_APP_ID = '3678970'  # TaskbarHero 的 Steam 编号
@@ -37,6 +37,13 @@ CRAFTED_NAME = 'tbh_butler_crafted.jsonl'
 
 GRADES = ['普通', '罕见', '稀有', '传奇', '不朽', '至宝', '超凡', '天界', '神圣', '宇宙']
 RARE_GRADES = {'超凡', '天界', '神圣', '宇宙'}
+# 合成的等级选项：(文字, sameLevelSynthesis, crossLevelSynthesis, 说明)
+SYNTH_LEVEL_MODES = [
+    ('只合同等级', True, False, '9 件的等级必须完全一样，80 和 90 级各合各的。凑得慢，但 9 件 90 级必出 90 级。'),
+    ('跨等级：80-90 混合合成', True, True,
+     '尽量往 90 级合。90 级够 9 件就单独合，必出 90 级；有 5~8 件时，用 5 件 90 级配 4 件 80 级，约 70% 出 90 级，多的 90 级留着；'
+     '不到 5 件就不混，混了也不会更容易出。80 级自己够 9 件就单独合，约 30% 出 90 级。'),
+    ('不限等级', False, True, '只看类别和品级，不管等级，凑够 9 件就试着合。等级差太多的，游戏不收，会跳过。')]
 CATEGORIES = [('equipment', '装备'), ('accessory', '首饰'), ('material', '材料'), ('relic', '圣物')]
 PLAGUE_DIFFICULTIES = ['噩梦', '地狱', '折磨']  # 对应游戏里的 1/2/3
 STAGE_DIFFICULTIES = ['普通', '噩梦', '地狱', '折磨']  # 对应游戏里的 0/1/2/3
@@ -58,6 +65,7 @@ DEFAULTS = {
     'categories': {'equipment': True, 'accessory': True, 'material': True},
     'maxGrades': {'equipment': 8, 'accessory': 8, 'material': 8},
     'sameLevelSynthesis': True,
+    'crossLevelSynthesis': True,
     'synthSkipInscription': True,
     'autoDepositUnsynthable': True,
     'autoDepositAllItems': True,
@@ -78,6 +86,8 @@ DEFAULTS = {
         'material': {'enabled': False, 'maxGrade': 4},
         'relic': {'enabled': False, 'maxGrade': 4},
     },
+    'corrosionCrafted': True,
+    'corrosionCraftedMaxGrade': 4,
     'corrosionWarehouseThresholdPercent': 50,
     'corrosionPollutionThreshold': 300,
     'corrosionMinimumIntervalMinutes': 5,
@@ -245,12 +255,25 @@ def craft_material_keys(max_grade):
     return sorted(keys)
 
 
+def synth_level_mode(cfg):
+    """设置对应 SYNTH_LEVEL_MODES 里的第几项。"""
+    if not cfg.get('sameLevelSynthesis', True):
+        return 2
+    return 1 if cfg.get('crossLevelSynthesis', True) else 0
+
+
 def needs_prices(cfg):
     """交易船要按价格挑东西；交易船关着时，保护能卖的物品不被合成、腐蚀也要看价格。"""
-    return bool(cfg.get('autoTradeShip') or cfg.get('tradeProtectQualified', True))
+    return bool(cfg.get('autoTradeShip') or cfg.get('tradeProtectQualified', True) or corrodes_crafted(cfg))
 
 
-def runtime_config(cfg, trade_state=None):
+def corrodes_crafted(cfg):
+    """自己做的低级装备也腐蚀：查不到市场价的一律留着，所以开着就要取价格。"""
+    return bool(cfg.get('autoCorrosion') and (cfg.get('autoCraft') or cfg.get('craftFrozenOrb', True)) and
+                cfg.get('corrosionCrafted', True))
+
+
+def runtime_config(cfg, trade_state=None, crafted_uids=()):
     """把界面设置翻译成游戏内脚本 start() 认识的配置。"""
     out = dict(cfg)
     out.update(FORCED_OFF)
@@ -275,6 +298,9 @@ def runtime_config(cfg, trade_state=None):
     out['liteCraftOrb'] = bool(cfg.get('craftFrozenOrb', True))
     if out['liteCraftOrb']:
         out['synthesisIgnoreItemIds'] = sorted(set(out['synthesisIgnoreItemIds']) | set(FROZEN_ORB_KEYS))
+    out['liteCorrodeCrafted'] = corrodes_crafted(cfg)
+    out['liteCorrodeCraftedMaxGrade'] = max(0, min(5, int(cfg.get('corrosionCraftedMaxGrade', 4))))
+    out['liteCraftedUids'] = list(crafted_uids)
     out['liteCraftStone'] = max(0, min(3, int(cfg.get('craftAbundanceDifficulty', 3)))) if cfg.get('craftAbundance', True) else -1
     # 公会祭坛：隔一段时间看一次，没打过的 Boss 带助战去打，封印到期 1 分钟后领奖
     out['liteAltar'] = bool(cfg.get('guildAltar', True))
@@ -376,10 +402,27 @@ class History:
             with self.lock, open(self.crafted_path, 'a', encoding='utf-8') as f:
                 for row in made:
                     f.write(json.dumps({'at': at, 'time': local_iso(at), 'pid': pid, 'itemId': int(row['itemKey']),
-                                        'name': self.info(row['itemKey'])[0], 'count': int(row.get('count') or 1)},
+                                        'name': self.info(row['itemKey'])[0], 'count': int(row.get('count') or 1),
+                                        'uid': str(row.get('uid') or '')},
                                        ensure_ascii=False, separators=(',', ':')) + '\n')
         except Exception as e:
             self.log('写制作记录失败：%s' % e)
+
+    def crafted_uids(self, limit=2000):
+        """最近做出来的物品的唯一编号（重启后还认得出哪些是自己做的）。1.0.15 以前没记编号。"""
+        uids = []
+        try:
+            with self.lock, open(self.crafted_path, encoding='utf-8') as f:
+                for line in f:
+                    try:
+                        uid = json.loads(line).get('uid')
+                    except ValueError:
+                        continue
+                    if uid:
+                        uids.append(str(uid))
+        except OSError:
+            pass
+        return uids[-limit:]
 
     def item_counts(self):
         """{物品键: [近24小时掉落, 全部掉落, 近24小时做出, 全部做出]}"""
@@ -675,8 +718,9 @@ class MarketService(threading.Thread):
             data = self.data
         if not data or time.time() - float(data.get('updatedAt', 0)) > PRICE_MAX_AGE:
             return None
-        items = {}
+        items, values = {}, {}   # values：在售价和求购价里高的那个，没人求购的也有
         for key, r in data['items'].items():
+            values[key] = max(r['s'], r['b'])
             price = r['s'] if basis == 'sell' else r['b']
             if not price > 0:
                 continue
@@ -687,7 +731,7 @@ class MarketService(threading.Thread):
                           'buyCny': r['b'], 'sellCny': r['s'], 'volume': r['v']}
         return json.dumps({'updatedAt': data['updatedAt'], 'replaceCache': True, 'currency': 'CNY',
                            'priceModel': 'tbhlite-tbhindex-%s' % basis, 'cnyPerUsd': data.get('cnyPerUsd', 0),
-                           'items': items}, ensure_ascii=False, separators=(',', ':'))
+                           'items': items, 'values': values}, ensure_ascii=False, separators=(',', ':'))
 
 
 class TradeState:
@@ -862,7 +906,7 @@ class Instance:
 
     def start(self, cfg):
         state = self.trade_state.snapshot() if self.trade_state else None
-        result = self.api.start(json.dumps(runtime_config(cfg, state), ensure_ascii=False))
+        result = self.api.start(json.dumps(runtime_config(cfg, state, self.history.crafted_uids()), ensure_ascii=False))
         self.market_key = None
         self.started = str(result).startswith('已启动')
         self.log('[%d] 启动：%s' % (self.pid, result))
@@ -1273,7 +1317,7 @@ class App(tk.Tk):
     def __init__(self):
         super().__init__()
         self.title('%s v%s' % (APP_NAME, VERSION))
-        self.geometry('860x960')
+        self.geometry('860x880')
         ico = os.path.join(RES_DIR, 'app.ico')
         if os.path.exists(ico):
             try:
@@ -1296,7 +1340,7 @@ class App(tk.Tk):
         for key, v in self.vars.items():
             if key in ('autoCorrosion', 'mainEnabled') or key.startswith(('rule_', 'cat_')):
                 v.trace_add('write', lambda *a: self.update_synth_hint())
-        for box in list(self.grade_boxes.values()) + list(self.synth_grade_boxes.values()):
+        for box in list(self.grade_boxes.values()) + list(self.synth_grade_boxes.values()) + [self.synth_level_box]:
             box.bind('<<ComboboxSelected>>', lambda e: self.update_synth_hint())
         self.update_synth_hint()
         self.protocol('WM_DELETE_WINDOW', self.on_close)
@@ -1336,35 +1380,39 @@ class App(tk.Tk):
 
         nb = ttk.Notebook(self)
         nb.pack(fill='both', expand=True, **pad)
+        # 状态和日志单独一页：以前和设置放在一起，设置一多日志就被挤没了
+        status = ttk.Frame(nb)
         main = ttk.Frame(nb)
         stats = ttk.Frame(nb)
         trade = ttk.Frame(nb)
-        nb.add(main, text='设置与状态')
+        nb.add(status, text='状态与日志')
+        nb.add(main, text='设置')
         nb.add(stats, text='掉落统计')
         nb.add(trade, text='交易船')
         stones = ttk.Frame(nb)
         nb.add(stones, text='灵魂石')
         self.nb = nb
         nb.bind('<<NotebookTabChanged>>', self.on_tab)
+        self.on_show = {str(stats): self.refresh_stats, str(trade): self.refresh_trade_view, str(stones): self.refresh_stones}
+        self.build_status(status, pad)
         self.build_main(main, pad)
         self.build_stats(stats, pad)
         self.build_trade(trade, pad)
         self.build_stones(stones, pad)
 
     def on_tab(self, _event=None):
-        i = self.nb.index('current')
-        if i == 1:
-            self.refresh_stats()
-        elif i == 2:
-            self.refresh_trade_view()
-        elif i == 3:
-            self.refresh_stones()
+        self.on_show.get(self.nb.select(), lambda: None)()
 
     def build_main(self, root, pad):
         syn = ttk.LabelFrame(root, text='自动合成（9 件同品级合 1 件）')
         syn.pack(fill='x', **pad)
         self.check(syn, 'mainEnabled', '启用').grid(row=0, column=0, sticky='w', **pad)
-        self.check(syn, 'sameLevelSynthesis', '只拿同一物品等级（Lv）的凑 9 件').grid(row=0, column=1, columnspan=2, sticky='w', **pad)
+        level = ttk.Frame(syn)
+        level.grid(row=0, column=1, columnspan=5, sticky='w', **pad)
+        ttk.Label(level, text='物品等级').pack(side='left')
+        self.synth_level_box = ttk.Combobox(level, values=[m[0] for m in SYNTH_LEVEL_MODES], state='readonly', width=26)
+        self.synth_level_box.current(synth_level_mode(self.cfg))
+        self.synth_level_box.pack(side='left', padx=6)
         self.synth_grade_boxes = {}
         for i, (key, name) in enumerate(SYNTH_CATEGORIES):
             ttk.Checkbutton(syn, text=name + ' 最高合到', variable=self.var(
@@ -1431,6 +1479,13 @@ class App(tk.Tk):
         self.craft_grade_box = ttk.Combobox(craft, values=GRADES[:3], state='readonly', width=6)
         self.craft_grade_box.current(max(0, min(2, int(self.cfg.get('craftMaxGrade', 2)))))
         self.craft_grade_box.pack(side='left', padx=4)
+        made = ttk.Frame(cor)
+        made.grid(row=8, column=0, columnspan=4, sticky='w', **pad)
+        self.check(made, 'corrosionCrafted', '自己做的低级装备也腐蚀，品级到').pack(side='left')
+        self.crafted_grade_box = ttk.Combobox(made, values=GRADES[:6], state='readonly', width=6)
+        self.crafted_grade_box.current(max(0, min(5, int(self.cfg.get('corrosionCraftedMaxGrade', 4)))))
+        self.crafted_grade_box.pack(side='left', padx=4)
+        ttk.Label(made, text='（上锁的、市场价够交易船最低价或查不到价的、\n和身上装备差不到 30 级的都留着）').pack(side='left')
         self.check(cor, 'craftFrozenOrb', '有皮革和铜块就做 Lv.10~20 副武器（每次各 1 个、500 金币），碰至宝冰冻法球').grid(
             row=7, column=0, columnspan=4, sticky='w', **pad)
 
@@ -1474,18 +1529,28 @@ class App(tk.Tk):
         ttk.Label(mp, text='两次切图至少隔（秒）').grid(row=4, column=3, columnspan=3, sticky='e', **pad)
         self.spin(mp, 'mapSwitchMinimumIntervalSeconds', 2, 3600, 4).grid(row=4, column=6, sticky='w', **pad)
 
-        st = ttk.LabelFrame(root, text='账号状态')
-        st.pack(fill='x', **pad)
-        self.status_text = tk.Text(st, height=7, wrap='word', state='disabled')
-        self.status_text.pack(fill='x', padx=4, pady=4)
+    def build_status(self, root, pad):
+        """上面账号状态，下面日志；中间的分隔条可以上下拖。"""
+        pane = ttk.PanedWindow(root, orient='vertical')
+        pane.pack(fill='both', expand=True, **pad)
 
-        lf = ttk.LabelFrame(root, text='日志')
-        lf.pack(fill='both', expand=True, **pad)
-        self.log_text = tk.Text(lf, wrap='word', state='disabled', height=8)
-        sb = ttk.Scrollbar(lf, command=self.log_text.yview)
-        self.log_text.configure(yscrollcommand=sb.set)
-        sb.pack(side='right', fill='y')
-        self.log_text.pack(fill='both', expand=True)
+        def text_box(title, height, weight):
+            frame = ttk.LabelFrame(pane, text=title)
+            pane.add(frame, weight=weight)
+            text = tk.Text(frame, wrap='char', state='disabled', height=height, width=1, relief='flat', padx=8, pady=6,
+                           spacing1=2, spacing3=2, font=('Microsoft YaHei UI', 9))
+            sb = ttk.Scrollbar(frame, command=text.yview)
+            text.configure(yscrollcommand=sb.set)
+            sb.pack(side='right', fill='y')
+            text.pack(side='left', fill='both', expand=True, padx=4, pady=4)
+            return text
+
+        self.status_text = text_box('账号状态', 14, 1)
+        self.log_text = text_box('日志', 18, 2)
+        self.status_text.tag_configure('head', font=('Microsoft YaHei UI', 9, 'bold'), spacing1=6)
+        # 太长的一行折下来时缩进，和下一条分得开
+        self.status_text.tag_configure('item', lmargin1=12, lmargin2=60)
+        self.log_text.tag_configure('line', lmargin2=60)
 
     def tree(self, parent, cols, widths, height):
         t = ttk.Treeview(parent, columns=cols, show='headings', height=height)
@@ -1697,7 +1762,9 @@ class App(tk.Tk):
         cfg['normalAct'] = max(1, min(3, int(cfg.get('normalAct', 3))))
         cfg['categories'] = {key: bool(self.vars['cat_' + key].get()) for key, _ in SYNTH_CATEGORIES}
         cfg['maxGrades'] = {key: self.synth_grade_boxes[key].current() for key, _ in SYNTH_CATEGORIES}
+        _, cfg['sameLevelSynthesis'], cfg['crossLevelSynthesis'], _ = SYNTH_LEVEL_MODES[max(0, self.synth_level_box.current())]
         cfg['craftMaxGrade'] = max(0, self.craft_grade_box.current())
+        cfg['corrosionCraftedMaxGrade'] = max(0, self.crafted_grade_box.current())
         cfg['craftAbundanceDifficulty'] = max(0, self.stone_box.current())
         cfg['tradePriceBasis'] = PRICE_BASIS[max(0, self.basis_box.current())][0]
         for key in ('autoTradeShipMinPriceCny', 'tradeMinBuyCny'):
@@ -1707,7 +1774,7 @@ class App(tk.Tk):
         return cfg
 
     def update_synth_hint(self):
-        """腐蚀开着的类别，合成只做高于腐蚀上限的品级，在界面上写明分界。"""
+        """腐蚀开着的类别，合成只做高于腐蚀上限的品级；在界面上写明品级分界和等级怎么凑。"""
         try:
             corrosion_on = self.vars['autoCorrosion'].get()
             synth_on = self.vars['mainEnabled'].get()
@@ -1726,7 +1793,9 @@ class App(tk.Tk):
             else:
                 text += '，不合成'
             parts.append(text)
-        self.synth_hint.configure(text='分界（腐蚀优先，剩下的才合成）：' + '；'.join(parts))
+        self.synth_hint.configure(text='品级（腐蚀优先，剩下的才合成）：' + '；'.join(parts) + '\n等级：' +
+                                  SYNTH_LEVEL_MODES[max(0, self.synth_level_box.current())][3] +
+                                  '65 级的传奇以上不合成，留着自己处理。')
 
     # ---------- 动作 ----------
     def on_start(self):
@@ -1760,6 +1829,9 @@ class App(tk.Tk):
                 STAGE_DIFFICULTIES[cfg['craftAbundanceDifficulty']], STONE_SHARD_NEED[cfg['craftAbundanceDifficulty']]))
         if cfg.get('autoCraft'):
             self.logger('制作：%s及以下的矿石、锭先做成装备再腐蚀（这些材料不合成、不进材料箱）' % GRADES[cfg['craftMaxGrade']])
+        if corrodes_crafted(cfg):
+            self.logger('腐蚀：自己做的低级装备，%s及以下的也腐蚀；上锁的、市场价 ≥ ¥%.2f 或查不到价的、和身上装备差不到 30 级的都留着' % (
+                GRADES[cfg['corrosionCraftedMaxGrade']], cfg['autoTradeShipMinPriceCny']))
         if cfg.get('guildAltar'):
             self.logger('公会祭坛：每 %d 分钟看一次，%s，到领奖时间 1 分钟后自动领' % (
                 runtime_config(cfg)['liteAltarIntervalMinutes'], '没打过的 Boss 自动去打，带公会助战' if cfg.get('guildAltarFight') else 'Boss 自己打'))
@@ -1789,11 +1861,13 @@ class App(tk.Tk):
             pass
         if lines:
             self.log_text.configure(state='normal')
-            self.log_text.insert('end', '\n'.join(lines) + '\n')
+            follow = self.log_text.yview()[1] >= 0.999   # 往上翻着看时不拽回底部
+            self.log_text.insert('end', '\n'.join(lines) + '\n', 'line')
             total = int(self.log_text.index('end-1c').split('.')[0])
             if total > 800:
                 self.log_text.delete('1.0', '%d.0' % (total - 800))
-            self.log_text.see('end')
+            if follow:
+                self.log_text.see('end')
             self.log_text.configure(state='disabled')
         self.render_status()
         self.after(500, self.pump)
@@ -1823,17 +1897,21 @@ class App(tk.Tk):
             for label, part in (('合成', syn), ('存仓', dep), ('材料箱', ms), ('腐蚀', cor), ('开箱', box), ('地图', plague),
                                 ('交易船', trade), ('制作', craft), ('祭坛', s.get('altar') or {})):
                 if part.get('last'):
-                    rows.append('  %s：%s' % (label, part['last']))
+                    last = str(part['last'])
+                    rows.append('  %s：%s' % (label, last[len(label) + 1:] if last.startswith(label + '：') else last))
         if not rows:
             rows = ['正在自动重启游戏，进度看日志。' if self.ctl.restart_pending
                     else '没有连接到游戏。先启动游戏再点“开始”。' if self.ctl.enabled else '未开始。']
         text = '\n'.join(rows)
         if getattr(self, '_last_status', None) != text:
             self._last_status = text
+            top = self.status_text.yview()[0]   # 正在往下翻时，刷新后留在原处
             self.status_text.configure(state='normal')
             self.status_text.delete('1.0', 'end')
-            self.status_text.insert('end', text)
+            for i, line in enumerate(rows):
+                self.status_text.insert('end', ('\n' if i else '') + line.strip(), 'item' if line.startswith('  ') else 'head')
             self.status_text.configure(state='disabled')
+            self.status_text.yview_moveto(top)
         self.state_label.configure(text='运行中' if self.ctl.enabled else '已停止')
 
 

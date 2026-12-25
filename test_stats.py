@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """掉落和制作统计的测试。运行：python -m pytest test_stats.py"""
 import json
+import threading
 import time
 
 import pytest
@@ -82,3 +83,40 @@ def test_altar_channel_is_logged():
     src = open(tbh_butler.os.path.join(tbh_butler.os.path.dirname(tbh_butler.__file__), 'tbh_butler.js'), encoding='utf-8').read()
     altar = "channelLog('公会祭坛'"
     assert altar in src and '[公会祭坛]' in tbh_butler.LOG_CHANNELS
+
+
+def test_crafted_uids_survive_restart(history):
+    history.record_crafted(1, [{'itemKey': 503091, 'count': 1, 'uid': '509617364167960000'}])
+    with open(history.crafted_path, 'a', encoding='utf-8') as f:
+        f.write('{"itemId":503091}\n坏行\n')   # 以前没记编号的、写坏的都跳过
+    assert history.crafted_uids() == ['509617364167960000']
+
+
+@pytest.mark.parametrize('change, want', [
+    ({'autoCraft': True}, True),
+    ({'autoCraft': False, 'craftFrozenOrb': False}, False),
+    ({'autoCraft': True, 'autoCorrosion': False}, False),
+    ({'autoCraft': True, 'corrosionCrafted': False}, False),
+])
+def test_corrode_crafted_config(change, want):
+    cfg = dict(tbh_butler.DEFAULTS, autoTradeShip=False, tradeProtectQualified=False, **change)
+    out = tbh_butler.runtime_config(cfg, crafted_uids=['1'])
+    assert (out['liteCorrodeCrafted'], out['liteCorrodeCraftedMaxGrade'], out['liteCraftedUids']) == (want, 4, ['1'])
+    assert tbh_butler.needs_prices(cfg) is want
+
+
+@pytest.mark.parametrize('basis, priced', [('sell', ['1', '2']), ('buy', ['2'])])
+def test_market_values_do_not_depend_on_basis(basis, priced):
+    market = tbh_butler.MarketService.__new__(tbh_butler.MarketService)
+    row = {'n': 'x', 'v': 9, 'su': 0.03, 'bu': 0, 't': ''}
+    market.lock, market.data = threading.Lock(), {'updatedAt': time.time(), 'items': {
+        '1': dict(row, s=0.21, b=0.0), '2': dict(row, s=0.5, b=0.7)}}
+    out = json.loads(market.payload(basis))
+    assert list(out['items']) == priced and out['values'] == {'1': 0.21, '2': 0.7}
+
+
+@pytest.mark.parametrize('cfg, mode', [({}, 1), ({'sameLevelSynthesis': True, 'crossLevelSynthesis': False}, 0),
+                                       ({'sameLevelSynthesis': False}, 2)])
+def test_synth_level_mode(cfg, mode):
+    assert tbh_butler.synth_level_mode(cfg) == mode
+    assert tbh_butler.synth_level_mode(dict(zip(('_', 'sameLevelSynthesis', 'crossLevelSynthesis', '_'), tbh_butler.SYNTH_LEVEL_MODES[mode]))) == mode
