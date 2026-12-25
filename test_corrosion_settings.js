@@ -4,7 +4,7 @@ const test = require('node:test'), assert = require('node:assert'), fs = require
 const src = fs.readFileSync(path.join(__dirname, 'tbh_butler.js'), 'utf8');
 const start = src.indexOf('// ==== TBH Butler: 改了腐蚀设置马上重新检查 ====');
 assert.ok(start > 0);
-const section = src.slice(start, src.indexOf('// ==== TBH Butler: 蓝色及以下制作材料', start));
+const section = src.slice(start, src.indexOf('// ==== TBH Butler: 合成只用魔方已解锁的档 ====', start));
 const fn = name => { const at = src.indexOf('\nfunction ' + name + '('); assert.ok(at > 0, name); return src.slice(at, src.indexOf('\n}\n', at) + 3); };
 
 function world(pollution = 760) {

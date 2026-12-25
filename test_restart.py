@@ -401,3 +401,58 @@ def test_unreadable_popup_is_reported_once_only_if_it_persists(popup):
     for _ in range(50):
         popup.c.watchdog(popup.now)
     assert popup.said('读不到') == 1 and popup.c.restart_pending is None
+
+
+class SynthInst:
+    pid, started, started_at, synth_paused_since, cube_retries = 7, True, 0, 0, 0
+
+    def __init__(self):
+        self.starts = 0
+
+    def start(self, cfg):
+        self.starts += 1
+
+
+def synth_rig(cfg=None, **syn):
+    logs = []
+    c = tbh_butler.Controller(logs.append, dict({'mainEnabled': True, 'autoCorrosion': True}, **(cfg or {})), None, None, None)
+    c.status_at = 1
+    c.status_snapshot = {7: {'synthesis': dict({'enabled': True, 'mode': 'native', 'paused': ''}, **syn), 'corrosion': {'enabled': True}, 'queue': 0}}
+    return c, SynthInst(), logs
+
+
+def run_synth(c, inst, seconds, start=1000):
+    for t in range(start, start + seconds + 1, 5):
+        c.recover_synthesis(inst, t)
+
+
+def test_cube_not_ready_retries_after_one_minute_then_slows_down():
+    c, inst, logs = synth_rig(enabled=False)
+    run_synth(c, inst, 60)
+    assert inst.starts == 1 and '魔方还没加载好' in logs[0] and '1 分钟' in logs[0]
+    run_synth(c, inst, 1000, 1065)
+    assert inst.starts == 6 and '10 分钟' in logs[-1]
+
+
+def test_real_synthesis_error_still_waits_ten_minutes():
+    c, inst, logs = synth_rig(enabled=False, paused='合成请求等待超时')
+    run_synth(c, inst, 595)
+    assert inst.starts == 0 and logs == ['[7] 合成已暂停：合成请求等待超时；10 分钟后自动重试。']
+    run_synth(c, inst, 5, 1600)
+    assert inst.starts == 1
+
+
+def test_status_read_before_start_is_ignored():
+    c, inst, logs = synth_rig(enabled=False)
+    inst.started_at = 2
+    run_synth(c, inst, 600)
+    assert logs == [] and inst.starts == 0
+
+
+def test_corrosion_alone_is_recovered_too():
+    c, inst, logs = synth_rig({'mainEnabled': False}, enabled=False)
+    run_synth(c, inst, 100)
+    assert inst.starts == 0
+    c.status_snapshot[7]['corrosion']['enabled'] = False
+    run_synth(c, inst, 60)
+    assert inst.starts == 1

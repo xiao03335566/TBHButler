@@ -153,7 +153,7 @@ rpc.exports.litestatus = function () {
         deposit: { count: g_depositCount, last: String(g_lastDepositResult || ''), queued: !!g_depositQueued },
         materialStash: { enabled: liteSweepActive(), moved: g_liteSweep.moved, last: g_liteSweep.last },
         corrosion: { count: g_corrosionCount, last: String(g_corrosionLastResult || ''),
-            pending: !!g_corrosionPending, nextCheckAt: g_corrosionNextCheckAt },
+            enabled: !!g_autoCorrosionEnabled, pending: !!g_corrosionPending, nextCheckAt: g_corrosionNextCheckAt },
         box: { enabled: !!g_autoOpenBoxes, boxes: g_lastBoxCount, attempts: g_boxAttemptCount,
             last: String(g_lastBoxOpenResult || '') },
         plague: { enabled: !!g_autoPlagueMapEnabled, last: String(g_autoPlagueLastResult || '') },
@@ -538,7 +538,8 @@ function liteFinishNormalRoute(context) {
     try { restorePlagueUiMask(context); } catch (e) { channelLog('自动地图', '传送门显示状态恢复失败：' + chineseError(e)); }
     if (g_liteNormalRoute === context) g_liteNormalRoute = null;
     g_lastServerRequestAt = Math.max(g_lastServerRequestAt, Date.now());
-    if (context.failureReason) {
+    if (context.cancelled) g_liteNormalNextCheckAt = Date.now() + 10000;
+    else if (context.failureReason) {
         g_liteNormalNextCheckAt = Date.now() + 5 * 60000;
         liteSetMapResult('回普通图失败：' + context.failureReason + '；5 分钟后再试');
     } else {
@@ -1229,6 +1230,90 @@ corrosionThresholdAllows = function (rows) {
         s.warehousePercent.toFixed(0) + '%（达到 ' + s.warehouseThresholdPercent + '% 腐蚀），能腐蚀的有 ' +
         (rows || []).filter(function (row) { return corrosionCandidate(row); }).length + ' 件。');
     return ok;
+};
+
+// ==== TBH Butler: 合成只用魔方已解锁的档 ====
+// 每一档要的魔方等级写在游戏配方表里（2026-12-25 读到：第 2 档 10 级，往上每档加 10，第 9 档 80 级），没到就切不过去。
+// 原版合材料总从第 9 档试起，切不过去就把整个合成停掉，魔方不到 80 级的人一直合不了。现在：
+//   没解锁的档不试；装备、首饰换成装得下的低一档，没有就不拿去凑（不限等级时也不会拖住同组的低等级物品）；
+//   读不到魔方等级时，被游戏拒绝的档记 30 分钟，材料当场换低一档；
+//   等级明明够却切不过去，只跳过这一组 10 分钟，不降档（降了出的东西差），也不停合成。
+var LITE_TIER_REFUSED = '游戏未切换到所需合成等级区间';
+var g_liteTierNeed = null, g_liteTierRefused = {}, g_liteTierLocked = {}, g_liteTierSaid = '';
+
+function liteTierNeeds() {
+    if (g_liteTierNeed) return g_liteTierNeed;
+    var need = {};
+    try {
+        var row = intPointerDictionaryRows(liteCraftStatic('bike'), 64).filter(function (r) { return r.key === 1; })[0];
+        readListObjects(row.value).forEach(function (xp) {
+            if (isBadPtr(xp) || managedType(xp) !== tbhName('xp')) return;
+            var sub = xp.add(32).readPointer();
+            if (!isBadPtr(sub) && sub.add(48).readS32() === 1) need[sub.add(56).readS32()] = sub.add(64).readS32();
+        });
+    } catch (e) { return {}; }
+    if (Object.keys(need).length) g_liteTierNeed = need;
+    return need;
+}
+
+function liteTierRefresh() {
+    var level = liteCubeLevel(), need = level > 0 ? liteTierNeeds() : {}, locked = {};
+    for (var t = 1; t <= 9; t++) {
+        if (level > 0 && need[t] != null ? need[t] > level : g_liteTierRefused[t] > Date.now()) locked[t] = true;
+    }
+    g_liteTierLocked = locked;
+    var tiers = Object.keys(locked), say = tiers.join(',');
+    if (say !== g_liteTierSaid && tiers.length) log('魔方' + (level > 0 ? ' ' + level + ' 级' : '等级没读到') +
+        '，合成第 ' + tiers.join('、') + ' 档还没解锁，先用低的档。');
+    g_liteTierSaid = say;
+    return locked;
+}
+
+var liteTierOrigForLevel = synthesisRecipeTierForLevel;
+synthesisRecipeTierForLevel = function (categoryKey, level) {
+    var recipe = liteTierOrigForLevel.apply(this, arguments);
+    if (!(Number(level) > 0) || !g_liteTierLocked[recipe.tier]) return recipe;
+    return (CURRENT_SYNTHESIS_LEVEL_BANDS[categoryKey] || []).reduce(function (best, b) {
+        return b[0] < recipe.tier && b[2] >= Number(level) && !g_liteTierLocked[b[0]] ? { tier: b[0], min: b[1], max: b[2] } : best;
+    }, recipe);
+};
+
+var liteTierOrigGroupRows = groupRows;
+groupRows = function (rows, options) {
+    var locked = liteTierRefresh();
+    if (!Object.keys(locked).length) return liteTierOrigGroupRows.apply(this, arguments);
+    var groups = liteTierOrigGroupRows.call(this, rows.filter(function (row) {
+        return !(Number(row.level) > 0) || !locked[synthesisRecipeTierForLevel(row.categoryKey, row.level).tier];
+    }), options);
+    groups.forEach(function (g) {
+        if (g.recipeTiers && g.recipeTiers.length > 1) g.recipeTiers = g.recipeTiers.filter(function (t) { return !locked[t]; });
+    });
+    return groups;
+};
+
+var liteTierOrigSynthesis = processNativeSynthesisQueueItem;
+processNativeSynthesisQueueItem = function (item) {
+    try { return liteTierOrigSynthesis.apply(this, arguments); }
+    catch (e) {
+        var batch = item && item.batch;
+        if (!batch || String(e && e.message || e).indexOf(LITE_TIER_REFUSED) < 0) throw e;
+        var tier = Number(batch.recipeTier), level = liteCubeLevel();
+        if (!(level > 0 && liteTierNeeds()[tier] != null)) {
+            g_liteTierRefused[tier] = Date.now() + 30 * 60000;
+            var lower = (batch.recipeTiers || []).filter(function (t) { return t < tier; });
+            if (lower.length) {
+                batch.recipeTiers = lower;
+                item.initialized = false;
+                item.deferUntil = Date.now() + 50;
+                g_queue.unshift(item);
+                log('游戏不给切合成第 ' + tier + ' 档，换第 ' + lower[0] + ' 档。');
+                return;
+            }
+        }
+        var why = '游戏不给切合成第 ' + tier + ' 档' + (level > 0 ? '（魔方 ' + level + ' 级）' : '，多半是魔方等级不够');
+        g_synthesisAutoFillRejectedGroups[batch.key] = { reason: why, at: Date.now(), retryAt: Date.now() + 10 * 60000 };
+        finishRecoverableSynthesisBatch(resolveSynthesisBridge(), item, why);
+    }
 };
 
 // ==== TBH Butler: 蓝色及以下制作材料先制作成装备，成品交给腐蚀 ====
@@ -2221,7 +2306,12 @@ function liteAltarDelay(next) {
 
 function liteAltarLoad(o) {
     var b = liteAltarBridge();
-    if (!b.inGuild.fn(b.inGuild.mi)) return liteAltarRetryCheck('没有加入公会，不检查祭坛', g_liteAltar.intervalMs);
+    if (!b.inGuild.fn(b.inGuild.mi)) {
+        // 刚登录时公会信息还没到，也会读成没加入，先多看几次
+        if (g_liteAltar.noGuild++ < 3) return liteAltarRetryCheck('还没读到公会，2 分钟后再看祭坛', 2 * 60000);
+        return liteAltarRetryCheck('没有加入公会，不检查祭坛', g_liteAltar.intervalMs);
+    }
+    g_liteAltar.noGuild = 0;
     var before = liteAltarDate(o.model.add(0x40));
     if (o.model.add(0x10).readU8() === 0) {
         var guild = b.guildId.fn(b.guildId.mi);
@@ -2647,6 +2737,7 @@ startLoop = function (configJson) {
     a.intervalMs = Math.max(30, Math.min(720, parseInt(cfg.liteAltarIntervalMinutes, 10) || 90)) * 60000;
     a.queued = false;
     a.wait = null;
+    a.noGuild = 0;
     a.stones = [];
     a.failures = {};
     a.fight = a.enabled && cfg.liteAltarFight === true;
@@ -2760,6 +2851,77 @@ function tbhNewPollutionReader() {
 """
 
 NEW_BUILD_FOOTER = r"""
+// ==== TBH Butler: 卡住的任务自己松开 ====
+// 每项任务排队时都立一个“已排队”的标记，做完才放下。任务要是从队列里丢了，标记放不下来，
+// 这一项和等它的几项就一直停着，要重开小管家才好。这里每分钟对一次：标记立着、队列里却没有它，
+// 连续两次都这样（至少隔 45 秒）就放下标记，让它重新排。
+var LITE_ORPHANS = [
+    { name: '制作', actions: ['liteCraft'], on: function () { return g_liteCraft.queued; }, clear: function () { g_liteCraft.queued = false; } },
+    { name: '公会祭坛', actions: ['liteAltar'], on: function () { return g_liteAltar.queued; }, clear: function () { g_liteAltar.queued = false; } },
+    { name: '材料箱', actions: ['liteMaterialSweep'], on: function () { return g_liteSweep.queued; }, clear: function () { g_liteSweep.queued = false; } },
+    { name: '回普通图', actions: ['liteNormalStageSwitch'], on: function () { return g_liteNormalQueued; }, clear: function () { g_liteNormalQueued = false; } },
+    { name: '传送门操作', actions: ['liteNormalUiRoute'], on: function () { return g_liteNormalRoute; }, clear: function () { liteCancelNormalRoute(); } },
+    { name: '腐蚀', actions: ['corrosionBatch'], on: function () { return g_corrosionQueued; }, clear: function () { g_corrosionQueued = false; } },
+    { name: '腐蚀结算', actions: ['corrosionFinish'], on: function () { return g_corrosionFinishQueued; }, clear: function () { g_corrosionFinishQueued = false; } },
+    { name: '存仓', actions: ['depositItem', 'depositVerify', 'fullBackpackDeposit'], on: function () { return g_depositQueued || g_depositPending; },
+        clear: function () { g_depositQueued = false; g_depositPending = null; } }
+];
+
+// 回普通图做到一半被打断（保存设置、停止、任务丢了）：排一个收尾，关传送门、恢复显示、放开切图
+function liteCancelNormalRoute() {
+    var context = g_liteNormalRoute;
+    if (!context) return;
+    context.cancelled = true;
+    liteQueueNormalRoute(context, 'finalize', 0);
+    ensureUpdateHook();
+}
+
+function liteReleaseOrphans() {
+    if (!g_running || g_activeAutomationAction) return [];
+    var now = Date.now();
+    return LITE_ORPHANS.filter(function (o) {
+        var lost = !!o.on() && !g_queue.some(function (item) { return o.actions.indexOf(item.action) >= 0; });
+        if (!lost) { o.since = 0; return false; }
+        if (!o.since) { o.since = now; return false; }
+        if (now - o.since < 45000) return false;
+        o.since = 0;
+        o.clear();
+        return true;
+    }).map(function (o) { return o.name; });
+}
+
+var liteOrphanOrigRepair = repairAutomationProgress;
+repairAutomationProgress = function () {
+    var released = liteReleaseOrphans();
+    if (released.length) cycleLog('这几项的任务丢了，已经松开重新排：' + released.join('、') + '。');
+    return liteOrphanOrigRepair.apply(this, arguments);
+};
+
+// 存仓失败后最长隔 5 分钟才重试，原版在这段时间里腐蚀、制作、领祭坛奖励也跟着等。它们不靠存仓，不用等
+var liteOrphanOrigCycleBusy = automationCycleBusy;
+automationCycleBusy = function () {
+    var one = g_depositRetryAt, bag = g_fullBackpackDepositRetryAt;
+    g_depositRetryAt = 0;
+    g_fullBackpackDepositRetryAt = 0;
+    try { return liteOrphanOrigCycleBusy.apply(this, arguments); }
+    finally { g_depositRetryAt = one; g_fullBackpackDepositRetryAt = bag; }
+};
+
+// 保存设置和停止都会清空队列，回普通图正做到一半的要收尾，不然以后再也不切图
+var liteOrphanStartLoop = startLoop;
+startLoop = function () {
+    var result = liteOrphanStartLoop.apply(this, arguments);
+    LITE_ORPHANS.forEach(function (o) { o.since = 0; });
+    liteCancelNormalRoute();
+    return result;
+};
+var liteOrphanStopLoop = stopLoop;
+stopLoop = function () {
+    var result = liteOrphanStopLoop.apply(this, arguments);
+    liteCancelNormalRoute();
+    return result;
+};
+
 // [新版兼容] 新版只放开自动开箱和自动存仓，其余功能先关掉
 var tbhCompatStartLoop = typeof startLoop === 'function' ? startLoop : null;
 var g_tbhCompatLogged = false;
@@ -3019,11 +3181,17 @@ def patch(src):
     rep("if (g_sameLevelSynthesis && level !== Number(batch.level || 0)) return", "if (g_sameLevelSynthesis && !liteSameLevel(level, batch)) return")
     rep("if (g_sameLevelSynthesis && selectedLevel !== Number(batch.level || 0)) {", "if (g_sameLevelSynthesis && !liteSameLevel(selectedLevel, batch)) {")
     rep("(g_sameLevelSynthesis && Number(selected.level || 0) !== Number(batch.level || 0))", "(g_sameLevelSynthesis && !liteSameLevel(selected.level, batch))")
+    # 合成等确认超时，原版把队列里别的任务也一起丢掉，它们的“已排队”标记就放不下来；只丢合成自己的
+    rep("            return item.action === 'boxOpen' || item.action === 'bossStageEnter';", "            return item.action !== 'synthesisBatch' && item.action !== 'synthesisCleanup';")
+    # 腐蚀有了回包、收尾却一直出错时，原版没有超时，会一直占着；3 分钟后也放开
+    rep("    if (!g_corrosionPending || g_corrosionPending.response) return;\n    var pendingAge",
+        "    if (!g_corrosionPending || (g_corrosionPending.response && Date.now() - g_corrosionPending.at < 180000)) return;\n    var pendingAge")
     # 开始时那行日志按类别写腐蚀范围，原版写的是没在用的统一品级
     rep("gradeZh(g_corrosionMaxGrade) + '及以下，'", "liteCorrosionRuleText() + '，'")
     rep("    batch.items = item.selectedItems.slice(0, g_threshold);\n",
         "    batch.items = item.selectedItems.slice(0, g_threshold);\n"
         "    if (batch.levelKey === LITE_TOP.key && liteTopHighs(batch.items) < LITE_TOP.need) {\n"
+        "        g_synthesisAutoFillRejectedGroups[batch.key] = { reason: '80-90 混合没放够 90 级', at: Date.now(), retryAt: Date.now() + 10 * 60000 };\n"
         "        finishRecoverableSynthesisBatch(bridge, item, '80-90 混合：放进去的 90 级不到 ' + LITE_TOP.need + ' 件，不合');\n"
         "        return;\n"
         "    }\n")

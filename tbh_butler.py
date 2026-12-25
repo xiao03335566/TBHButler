@@ -19,7 +19,7 @@ import frida
 import steam_cloud
 
 APP_NAME = 'TBH小管家'
-VERSION = '1.0.20'
+VERSION = '1.0.22'
 CREDIT = '基于 buguniaoOVO/TBHHelper（TBH助手，by 阿丸AWan）二次开发'
 GAME_EXE = 'taskbarhero.exe'
 STEAM_APP_ID = '3678970'  # TaskbarHero 的 Steam 编号
@@ -798,6 +798,7 @@ class TradeState:
 LOG_CHANNELS = ('[自动合成]', '[自动存仓]', '[自动腐蚀]', '[自动开箱]', '[自动地图]', '[自动周期]', '[自动交易船]', '[自动制作]', '[公会祭坛]')
 LOG_KEYWORDS = ('合成', '存仓', '腐蚀', '开箱', '失败', '错误', '不可用', '等待游戏登录')
 SYNTH_PAUSE_RESTART_SECONDS = 600
+CUBE_NOT_READY_SECONDS = 60   # 刚登录时魔方还没加载好，隔 1 分钟再接；5 次还不行就按 10 分钟一次
 # 服务器错误提示：没有确认按钮的（游戏已停住）等 60 秒，有按钮但点了还在的等 120 秒，然后重启游戏
 POPUP_FROZEN_RESTART_SECONDS = 60
 POPUP_ANY_RESTART_SECONDS = 120
@@ -846,6 +847,8 @@ class Instance:
         self.next_start_at = 0
         self.last_repair = time.time()
         self.synth_paused_since = 0
+        self.cube_retries = 0
+        self.started_at = 0
         self.attached_at = time.time()
         self.last_box_ok = 0
         self.popup_errors = 0
@@ -909,6 +912,7 @@ class Instance:
         result = self.api.start(json.dumps(runtime_config(cfg, state, self.history.crafted_uids()), ensure_ascii=False))
         self.market_key = None
         self.started = str(result).startswith('已启动')
+        self.started_at = time.time()
         self.log('[%d] 启动：%s' % (self.pid, result))
         return self.started
 
@@ -948,6 +952,7 @@ class Controller(threading.Thread):
         self.enabled = False
         self.js_source = open(JS_PATH, encoding='utf-8').read()
         self.status_snapshot = {}
+        self.status_at = 0
         self.item_view = {}
         self.failed_pids = {}
         self.restart_times = []
@@ -1282,24 +1287,33 @@ class Controller(threading.Thread):
 
     def recover_synthesis(self, inst, now):
         """合成出错时游戏内脚本会停掉合成防止重复提交。等 10 分钟、队列空了再重启一次，
-        这时上一批要么已经被游戏确认、要么确实没提交，不会重复。"""
-        if not inst.started or not self.cfg.get('mainEnabled'):
+        这时上一批要么已经被游戏确认、要么确实没提交，不会重复。
+        刚登录时魔方还没加载好，合成和腐蚀都会被关掉，什么也没提交过，隔 1 分钟就再接一次。"""
+        synth, corrode = bool(self.cfg.get('mainEnabled')), bool(self.cfg.get('autoCorrosion'))
+        if not inst.started or not (synth or corrode):
             inst.synth_paused_since = 0
             return
+        if self.status_at <= inst.started_at:
+            return   # 状态还是启动之前读的，不算数
         snap = self.status_snapshot.get(inst.pid) or {}
-        syn = snap.get('synthesis') or {}
-        if syn.get('enabled') and syn.get('mode') == 'native':
-            inst.synth_paused_since = 0
-            return
+        syn, cor = snap.get('synthesis') or {}, snap.get('corrosion') or {}
         if not syn:
             return
+        if not ((synth and not (syn.get('enabled') and syn.get('mode') == 'native')) or
+                (corrode and cor.get('enabled') is False)):
+            inst.synth_paused_since = inst.cube_retries = 0
+            return
+        reason = syn.get('paused')
+        wait = SYNTH_PAUSE_RESTART_SECONDS if reason or inst.cube_retries >= 5 else CUBE_NOT_READY_SECONDS
         if not inst.synth_paused_since:
             inst.synth_paused_since = now
-            self.log('[%d] 合成已暂停：%s；%d 分钟后自动重试。' % (
-                inst.pid, syn.get('paused') or syn.get('last') or '未知原因', SYNTH_PAUSE_RESTART_SECONDS // 60))
+            self.log('[%d] %s；%d 分钟后自动重试。' % (inst.pid, '合成已暂停：%s' % reason if reason else
+                                              '魔方还没加载好，合成和腐蚀先停着', wait // 60))
             return
-        if now - inst.synth_paused_since >= SYNTH_PAUSE_RESTART_SECONDS and not snap.get('queue'):
+        if now - inst.synth_paused_since >= wait and not snap.get('queue'):
             inst.synth_paused_since = 0
+            if not reason:
+                inst.cube_retries += 1
             self.log('[%d] 重新启动自动任务以恢复合成。' % inst.pid)
             inst.start(self.cfg)
 
@@ -1311,6 +1325,7 @@ class Controller(threading.Thread):
             except Exception as e:
                 snap[pid] = {'error': str(e)}
         self.status_snapshot = snap
+        self.status_at = time.time()
 
 
 class App(tk.Tk):
@@ -1460,34 +1475,35 @@ class App(tk.Tk):
             box.current(max(0, min(9, int(rule.get('maxGrade', 4)))))
             box.grid(row=r, column=c + 1, sticky='w', **pad)
             self.grade_boxes[key] = box
-        ttk.Label(cor, text='仓库占用达到（%）').grid(row=3, column=0, sticky='e', **pad)
-        self.spin(cor, 'corrosionWarehouseThresholdPercent', 1, 100).grid(row=3, column=1, sticky='w', **pad)
-        ttk.Label(cor, text='或污染度低于').grid(row=3, column=2, sticky='e', **pad)
-        self.spin(cor, 'corrosionPollutionThreshold', 0, 100000, 8).grid(row=3, column=3, sticky='w', **pad)
-        ttk.Label(cor, text='检查间隔（分钟）').grid(row=4, column=0, sticky='e', **pad)
-        self.spin(cor, 'corrosionMinimumIntervalMinutes', 1, 1440).grid(row=4, column=1, sticky='w', **pad)
+        ttk.Label(cor, text='满足下面任意一个就开始腐蚀：').grid(row=3, column=0, columnspan=2, sticky='w', **pad)
+        ttk.Label(cor, text='仓库占用达到（%）').grid(row=4, column=0, sticky='e', **pad)
+        self.spin(cor, 'corrosionWarehouseThresholdPercent', 1, 100).grid(row=4, column=1, sticky='w', **pad)
+        ttk.Label(cor, text='污染度低于').grid(row=4, column=2, sticky='e', **pad)
+        self.spin(cor, 'corrosionPollutionThreshold', 0, 100000, 8).grid(row=4, column=3, sticky='w', **pad)
+        ttk.Label(cor, text='检查间隔（分钟）').grid(row=3, column=2, sticky='e', **pad)
+        self.spin(cor, 'corrosionMinimumIntervalMinutes', 1, 1440).grid(row=3, column=3, sticky='w', **pad)
         prot = ttk.Frame(cor)
-        prot.grid(row=5, column=0, columnspan=4, sticky='w', **pad)
+        prot.grid(row=6, column=0, columnspan=4, sticky='w', **pad)
         ttk.Label(prot, text='保护（不腐蚀）：').pack(side='left')
         for key, name in [('corrosionProtectSoulstones', '灵魂石'), ('corrosionProtectOfferingMaterials', '供奉材料'),
                           ('corrosionProtectJackTickets', '杰克入场券'), ('corrosionProtectRelics', '圣物'),
                           ('corrosionExcludeOfferingCoins', '供奉硬币')]:
             self.check(prot, key, name).pack(side='left', padx=4)
         craft = ttk.Frame(cor)
-        craft.grid(row=6, column=0, columnspan=4, sticky='w', **pad)
+        craft.grid(row=7, column=0, columnspan=4, sticky='w', **pad)
         self.check(craft, 'autoCraft', '矿石、锭先在魔方做成装备再腐蚀（这些材料不合成、不进材料箱，耗金币），品级到').pack(side='left')
         self.craft_grade_box = ttk.Combobox(craft, values=GRADES[:3], state='readonly', width=6)
         self.craft_grade_box.current(max(0, min(2, int(self.cfg.get('craftMaxGrade', 2)))))
         self.craft_grade_box.pack(side='left', padx=4)
         made = ttk.Frame(cor)
-        made.grid(row=8, column=0, columnspan=4, sticky='w', **pad)
+        made.grid(row=9, column=0, columnspan=4, sticky='w', **pad)
         self.check(made, 'corrosionCrafted', '自己做的低级装备也腐蚀，品级到').pack(side='left')
         self.crafted_grade_box = ttk.Combobox(made, values=GRADES[:6], state='readonly', width=6)
         self.crafted_grade_box.current(max(0, min(5, int(self.cfg.get('corrosionCraftedMaxGrade', 4)))))
         self.crafted_grade_box.pack(side='left', padx=4)
         ttk.Label(made, text='（上锁的、市场价够交易船最低价或查不到价的、\n和身上装备差不到 30 级的都留着）').pack(side='left')
         self.check(cor, 'craftFrozenOrb', '有皮革和铜块就做 Lv.10~20 副武器（每次各 1 个、500 金币），碰至宝冰冻法球').grid(
-            row=7, column=0, columnspan=4, sticky='w', **pad)
+            row=8, column=0, columnspan=4, sticky='w', **pad)
 
         row = ttk.Frame(root)
         row.pack(fill='x')

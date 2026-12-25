@@ -3,7 +3,7 @@
 const test = require('node:test'), assert = require('node:assert'), fs = require('fs'), vm = require('vm'), path = require('path');
 const src = fs.readFileSync(path.join(__dirname, 'tbh_butler.js'), 'utf8');
 const start = src.indexOf('// ==== TBH Butler: 公会祭坛 ====');
-const end = src.indexOf('// [新版兼容] 新版只放开自动开箱', start);
+const end = src.indexOf('// ==== TBH Butler: 卡住的任务自己松开 ====', start);
 assert.ok(start > 0 && end > start);
 const MIN = 60000, HOUR = 60 * MIN, T0 = new Date(2026, 11, 24, 14, 0, 0).getTime();
 
@@ -140,7 +140,12 @@ test('读不出来、没进公会、还没加载好：隔一阵再看，不刷�
     w = world(null, { inGuild: 0 });
     w.run(4 * HOUR);
     assert.equal(w.loads, 0);
-    assert.equal(w.logs.length, 1);
+    assert.equal(w.logs.length, 2);   // 先当成还没读到，多看几次才认定没加入
+    w = world(null, { inGuild: 0 });
+    w.run(MIN);
+    w.inGuild = 1;                    // 刚登录时读成没加入，2 分钟后就好
+    w.run(4 * MIN);
+    assert.equal(w.loads, 1);
     w = world(null, { objects: false });
     w.run(HOUR);
     assert.equal(w.logs.length, 1);
