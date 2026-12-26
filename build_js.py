@@ -105,6 +105,7 @@ function tbhLiteAttachGate(target, callbacks) {
     var flag = mem, notBefore = mem.add(8);
     flag.writeS32(0); notBefore.writeS64(0);
     var cb = new NativeCallback(function () {
+        g_liteMainThread = Process.getCurrentThreadId();
         try { callbacks.onEnter.call({}); } catch (e) {}
         tbhLiteGateSync();
     }, 'void', []);
@@ -132,6 +133,71 @@ function tbhLiteAttachGate(target, callbacks) {
     setInterval(tbhLiteGateSync, 100);
     tbhLiteGateSync();
     return listener;
+}
+
+// ==== TBH Butler: 不调用引擎，直接看界面开没开 ====
+// 脚本线程不能调用 Unity 自己的函数（get_gameObject、FindObjectsOfType 这类）：它们要抢引擎内部的
+// 对象锁，撞上游戏正在建、删对象时锁会丢，游戏主线程从此一直等，窗口“未响应”（2026-12-26 15:15 抓到的现场）。
+// 所以只读内存里现成的状态。各字段的位置从引擎自己的读取函数里取，认不出来就报错，不乱读。
+var g_liteMainThread = 0;
+var g_liteUnityLayout = null;
+function liteUnityCode(name, pattern) {
+    var p = il2cpp.resolveIcall(Memory.allocUtf8String(name));
+    if (isBadPtr(p)) throw new Error('引擎里没有 ' + name);
+    for (var i = 0; i < 3 && p.readU8() === 0xe9; i++) p = p.add(5 + p.add(1).readS32());   // 只是个跳板
+    var code = new Uint8Array(p.readByteArray(pattern.length)), field = -1;
+    pattern.forEach(function (want, k) {
+        if (want === null) field = code[k];
+        else if (code[k] !== want) throw new Error('引擎里 ' + name + ' 的写法变了');
+    });
+    return field;
+}
+function liteUnityLayout() {
+    if (g_liteUnityLayout) return g_liteUnityLayout;
+    var lay = {
+        // push rbx; sub rsp,20h; mov rdx,[rcx+??]
+        gameObject: liteUnityCode('UnityEngine.Component::get_gameObject_Injected',
+            [0x40, 0x53, 0x48, 0x83, 0xec, 0x20, 0x48, 0x8b, 0x51, null]),
+        // movzx eax, byte ptr [rcx+??]; ret
+        self: liteUnityCode('UnityEngine.GameObject::get_activeSelf_Injected', [0x0f, 0xb6, 0x41, null, 0xc3]),
+        // push rbx; sub rsp,20h; cmp byte ptr [rcx+??],0FFh
+        hierarchy: liteUnityCode('UnityEngine.GameObject::get_activeInHierarchy_Injected',
+            [0x40, 0x53, 0x48, 0x83, 0xec, 0x20, 0x80, 0x79, null, 0xff]),
+        // movss xmm0,[rcx+??]; ret
+        alpha: liteUnityCode('UnityEngine.CanvasGroup::get_alpha_Injected', [0xf3, 0x0f, 0x10, 0x41, null, 0xc3])
+    };
+    g_liteUnityLayout = lay;
+    return lay;
+}
+function liteUnityNative(managed) { return isBadPtr(managed) ? ptr(0) : managed.add(0x10).readPointer(); }
+// 引擎把“连同上级都开着”记在一个字节里：0 没开，1 开着，0xff 还没算过。没算过时沿上级一层层看。
+function liteGameObjectShown(go) {
+    var lay = liteUnityLayout();
+    for (var depth = 0; depth < 64 && !isBadPtr(go); depth++) {
+        var known = go.add(lay.hierarchy).readU8();
+        if (known !== 0xff) return known !== 0;
+        if (!go.add(lay.self).readU8() || (go.add(0xc).readU32() >>> 20 & 1)) return false;
+        var transform = go.add(0x20).readPointer().add(8).readPointer();   // 第一个组件总是 Transform
+        var parent = isBadPtr(transform) ? ptr(0) : transform.add(0x80).readPointer();
+        if (isBadPtr(parent)) return true;
+        go = parent.add(lay.gameObject).readPointer();
+    }
+    return false;
+}
+function liteComponentShown(component) {
+    var native = liteUnityNative(component);
+    return !isBadPtr(native) && liteGameObjectShown(native.add(liteUnityLayout().gameObject).readPointer());
+}
+function liteCanvasAlpha(group) {
+    var native = liteUnityNative(group);
+    return isBadPtr(native) ? 0 : native.add(liteUnityLayout().alpha).readFloat();
+}
+function liteStageUi() {
+    var info = classInfo('TaskbarHero', 'UIManager');
+    if (info.fields.Ui_Stage == null) return [];
+    var manager = findStaticSingleton(info.klass, 'TaskbarHero.UIManager');
+    var ui = isBadPtr(manager) ? ptr(0) : manager.add(info.fields.Ui_Stage).readPointer();
+    return liteComponentShown(ui) ? [ui] : [];
 }
 '''
 
@@ -1579,7 +1645,7 @@ function liteCraftPass() {
 // 游戏主线程执行；错误自己处理，不落进原版通用错误分支
 function liteProcessCraft(item) {
     g_liteCraft.queued = false;
-    var bridge = null;
+    var bridge = null, step = '准备';   // 游戏函数报错只有一句 system error，记下当时在做哪步
     try {
         if (!g_running || !g_liteCraft.enabled) return;
         bridge = resolveSynthesisBridge();
@@ -1591,12 +1657,14 @@ function liteProcessCraft(item) {
         var rows = liteCraftScan();
         var byUid = {};
         rows.forEach(function (row) { byUid[String(row.uid)] = row; });
+        step = '切换配方';
         bridge.reset.fn(bridge.reset.mi);
         // 已经停在这个配方上时游戏回 false，所以只看现在选中的是不是它
         bridge.selectSpecificRecipe.fn(recipe.xp, bridge.selectSpecificRecipe.mi);
         if (!sameNativePointer(liteCraftStatic('bikk'), recipe.xp)) throw new Error('切换到制作配方失败');
         c.setType.fn(item.type, c.setType.mi);
         if (c.getType.fn(c.getType.mi) !== item.type) throw new Error('选择制作部位失败');
+        step = '放材料';
         var picks = [];
         for (var i = 0; i < item.picks.length; i++) {
             var pick = item.picks[i], row = byUid[pick.uid];
@@ -1632,6 +1700,7 @@ function liteProcessCraft(item) {
             liteCraftFail(item.backoff || item.tier, '制作' + liteCraftName(item) + '的材料没放齐（要 ' + wanted + ' 个，放进 ' + placed + ' 个）', 30 * 60000);
             return;
         }
+        step = '提交';
         if (bridge.refreshRecipe) bridge.refreshRecipe.fn(0, bridge.refreshRecipe.mi);
         bridge.triggerRecipe.fn(bridge.triggerRecipe.mi);
         g_liteCraft.pending = { at: Date.now(), tier: item.tier, type: item.type, stone: !!item.stone, backoff: item.backoff,
@@ -1642,7 +1711,7 @@ function liteProcessCraft(item) {
                 item.stone && (p.key === LITE_STONE.shard ? '灵魂石碎片' : '空灵魂石') || p.key) + '×' + p.quantity; }).join('、') + '，' + item.gold + ' 金币）。');
     } catch (e) {
         try { if (bridge) bridge.reset.fn(bridge.reset.mi); } catch (resetError) {}
-        liteCraftFail(item.backoff || item.tier, '制作出错：' + chineseError(e), 30 * 60000);
+        liteCraftFail(item.backoff || item.tier, '制作出错（' + step + '）：' + chineseError(e), 30 * 60000);
     }
 }
 
@@ -1761,10 +1830,7 @@ function liteIssuePopupLayout() {
 }
 
 function liteComponentVisible(component) {
-    if (isBadPtr(component)) return false;
-    var u = tbhUnityGo();
-    var go = u.componentGameObject.fn(component, u.componentGameObject.mi);
-    return !isBadPtr(go) && !!u.gameObjectActiveInHierarchy.fn(go, u.gameObjectActiveInHierarchy.mi);
+    return liteComponentShown(component);
 }
 
 // 参数对象里的第 3 个开关：确认按钮不是“关掉提示”，而是接不上服务器后的退出处理。
@@ -2031,10 +2097,7 @@ var LITE_CUBE_HOLD_TEXT = '魔方窗口开着，先让给你用';
 var g_liteCubeYield = { open: false, idle: false, signature: '', changedAt: 0, errorLogged: false };
 
 function liteCubeWindowOpen() {
-    var ui = resolveSynthesisCubeUi();
-    var bridge = resolveCurrentTradeBridge();
-    var go = bridge.componentGameObject.fn(ui, bridge.componentGameObject.mi);
-    return !isBadPtr(go) && !!bridge.gameObjectActiveInHierarchy.fn(go, bridge.gameObjectActiveInHierarchy.mi);
+    return liteComponentShown(resolveSynthesisCubeUi());
 }
 
 function liteCubeSignature() {
@@ -3113,17 +3176,6 @@ function tbhWrapTrigger(triggerRecipe) {
 // 新版污染值：PlaguelandsController.bwul(yf) +0x10 是 ObscuredLong，用游戏自己的解密函数读
 // （ACTk ObscuredLong.op_Implicit(ObscuredLong):Int64）
 var TBH_NEW_OBSCURED_LONG_DECRYPT = 0x7520e0;
-// 新版：魔方窗口是否开着（只用 Unity 自带接口，按名字找，不校验 RVA）
-var g_tbhUnityGo = null;
-function tbhUnityGo() {
-    if (g_tbhUnityGo) return g_tbhUnityGo;
-    var go = resolveCubeBridgeMethod({ namespace: 'UnityEngine', className: 'Component', imageName: 'UnityEngine.CoreModule.dll', methodName: 'get_gameObject', argCount: 0 });
-    var act = resolveCubeBridgeMethod({ namespace: 'UnityEngine', className: 'GameObject', imageName: 'UnityEngine.CoreModule.dll', methodName: 'get_activeInHierarchy', argCount: 0 });
-    go.fn = new NativeFunction(go.ptr, 'pointer', ['pointer', 'pointer']);
-    act.fn = new NativeFunction(act.ptr, 'bool', ['pointer', 'pointer']);
-    g_tbhUnityGo = { componentGameObject: go, gameObjectActiveInHierarchy: act };
-    return g_tbhUnityGo;
-}
 function tbhCubeStaticPtr(name) {
     var info = runtimeClassFields(findClassByEnumeratedName('', 'Cube'));
     var fi = info.fieldInfos[tbhName(name)];
@@ -3360,9 +3412,7 @@ def patch_new_build(src):
     rep("info.fieldInfos[tbhName('bikk')]))) !== 'xp') {", "info.fieldInfos[tbhName('bikk')]))) !== tbhName('xp')) {")
     rep("managedType(recipeRow.value) !== 'xp') {", "managedType(recipeRow.value) !== tbhName('xp')) {")
 
-    # 魔方窗口让开：新版不走交易船桥，也不走制作桥
-    rep("    var ui = resolveSynthesisCubeUi();\n    var bridge = resolveCurrentTradeBridge();",
-        "    var ui = resolveSynthesisCubeUi();\n    var bridge = (typeof tbhNewBuild === 'function' && tbhNewBuild()) ? tbhUnityGo() : resolveCurrentTradeBridge();")
+    # 魔方窗口让开：新版不走制作桥
     rep("    return String(liteCraftStatic('bikk')) + '|' + (readCubeSlotUids(resolveSynthesisBridge()) || []).join(',');",
         "    return String((typeof tbhNewBuild === 'function' && tbhNewBuild()) ? tbhCubeStaticPtr('bikk') : liteCraftStatic('bikk')) + '|' + (readCubeSlotUids(resolveSynthesisBridge()) || []).join(',');")
 
@@ -3443,6 +3493,21 @@ def patch(src):
     rep('var TRADE_SHIP_X_EXECUTION_ENABLED = true;', 'var TRADE_SHIP_X_EXECUTION_ENABLED = false; // [lite] X 是下载回游戏，不点')
     rep('setTimeout(function () {\n    try {\n        var diagnosis = JSON.parse(corrosionPollutionDiagnostics());',
         'if (false) setTimeout(function () {\n    try {\n        var diagnosis = JSON.parse(corrosionPollutionDiagnostics());')
+    # 脚本线程不碰引擎的对象锁（见 GATE_JS 里“不调用引擎，直接看界面开没开”）
+    rep("        var rows = findObjectsOfType(stageClass);\n        if (!rows.length) return false;",
+        "        var rows = liteStageUi();\n        if (!rows.length) return false;")
+    rep("            var healthClass = il2cpp.objectGetClass(health);\n"
+        "            var alphaMethod = il2cpp.classGetMethod(healthClass, Memory.allocUtf8String('get_alpha'), 0);\n"
+        "            var alphaPtr = methodPtr(alphaMethod);\n"
+        "            if (isBadPtr(alphaPtr)) continue;\n"
+        "            var alpha = new NativeFunction(alphaPtr, 'float', ['pointer', 'pointer'])(health, alphaMethod);\n",
+        "            var alpha = liteCanvasAlpha(health);\n")
+    rep("    var objectClass = klass('UnityEngine', 'Object', 'UnityEngine.CoreModule.dll');\n",
+        "    if (!g_liteMainThread || Process.getCurrentThreadId() !== g_liteMainThread) return [];   // 只许在游戏主线程找\n"
+        "    var objectClass = klass('UnityEngine', 'Object', 'UnityEngine.CoreModule.dll');\n")
+    # 记录管理器由游戏记日志时顺手记下，不再每 10 秒满场景找一遍
+    rep("        var managers = findObjectsOfType(info.klass);\n"
+        "        if (managers.length > 0 && setBoxLogHistoryManager(managers[0])) return managers[0];\n", "")
     # 4. 每轮不再打印材料仓结构诊断
     rep('    logMaterialStashStructure(false);\n    if (g_autoBossEnabled)',
         '    if (g_autoBossEnabled)')

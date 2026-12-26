@@ -289,7 +289,9 @@ def hang(monkeypatch):
     rig.inst = FakeInst(100)
     rig.inst.started, rig.inst.detached, rig.hung = True, False, True
     c.instances[100] = rig.inst
+    rig.box = ''
     monkeypatch.setattr(steam_cloud, 'window_hung', lambda pid: rig.hung)
+    monkeypatch.setattr(steam_cloud, 'fatal_box', lambda pid: rig.box)
 
     def wait(seconds, step=5):
         for _ in range(int(seconds // step)):
@@ -345,6 +347,66 @@ def test_hang_counts_toward_restart_limit(hang):
 
 def test_window_hung_reads_real_windows():
     assert steam_cloud.window_hung(os.getpid()) is False
+
+
+# 2026-12-26 15:18：游戏刚打开 3 秒就接入，游戏弹“Fatal error in GC”，窗口又不算“未响应”，一直停在那
+@pytest.mark.parametrize('attached', [True, False])
+def test_crash_box_restarts_game(hang, attached):
+    hang.hung, hang.box, hang.inst.started = False, 'Fatal error in GC', False
+    if not attached:
+        hang.c.instances.clear()
+        hang.c.new_pids[100] = [hang.now, None]
+    hang.wait(15)
+    assert hang.killed == []
+    hang.wait(5)
+    assert hang.killed == [100] and hang.said('Fatal error in GC') == 1
+    hang.c.handle(hang.c.cmds.get_nowait())
+    assert hang.c.restart_pending['pid'] == 100 and hang.inst.closed is attached
+    hang.sync = 'ok'
+    hang.go(10)
+    assert len(hang.launched) == 1
+
+
+@pytest.fixture
+def fresh(hang, monkeypatch):
+    """游戏刚打开、还没接入。"""
+    hang.hung, hang.window, hang.attached = False, False, []
+    hang.c.instances.clear()
+    monkeypatch.setattr(steam_cloud, 'game_window_open', lambda pid: hang.window)
+
+    def attach(pid, *_):
+        hang.attached.append(hang.now)
+        raise RuntimeError('测试里不接入')
+    monkeypatch.setattr(tbh_butler, 'Instance', attach)
+
+    def tick(seconds):
+        for _ in range(seconds):
+            hang.now += 1
+            hang.c.tick(hang.now)
+        return len(hang.attached)
+    hang.tick = tick
+    return hang
+
+
+def test_attach_waits_for_game_window(fresh):
+    assert fresh.tick(20) == 0
+    fresh.window = True
+    assert fresh.tick(5) == 0
+    assert fresh.tick(1) == 1
+
+
+def test_attach_without_window_after_a_minute(fresh):
+    assert fresh.tick(60) == 0
+    assert fresh.tick(1) == 1
+
+
+def test_never_attach_to_crashed_game(fresh):
+    fresh.box, fresh.window = 'Fatal error in GC', True
+    assert fresh.tick(200) == 0
+
+
+def test_window_checks_read_real_windows():
+    assert steam_cloud.fatal_box(os.getpid()) == '' and steam_cloud.game_window_open(os.getpid()) is False
 
 
 class PopupApi:

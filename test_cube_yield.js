@@ -16,7 +16,7 @@ function world() {
         w, Date: { now: () => w.now }, emit() {}, log() {}, cycleLog: s => w.logs.push(s), chineseError: String,
         isBadPtr: p => !p,
         resolveSynthesisCubeUi() { if (w.broken) throw new Error('界面没了'); return 'ui'; },
-        resolveCurrentTradeBridge: () => ({ componentGameObject: { fn: () => 'go' }, gameObjectActiveInHierarchy: { fn: () => w.open ? 1 : 0 } }),
+        liteComponentShown: ui => ui === 'ui' && w.open,
         resolveSynthesisBridge: () => ({ reset: { fn: () => { w.calls.push('reset'); w.slots = []; } } }),
         readCubeSlotUids: () => w.slots, liteCraftStatic: () => w.recipe,
         g_synthesisEnabled: true, g_corrosionPending: null, g_corrosionQueued: false, g_liteCraft: { enabled: true, pending: null, queued: false, last: '' },

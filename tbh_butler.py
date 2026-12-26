@@ -20,7 +20,7 @@ import steam_cloud
 import tray
 
 APP_NAME = 'TBH小管家'
-VERSION = '1.0.23'
+VERSION = '1.0.24'
 CREDIT = '基于 buguniaoOVO/TBHHelper（TBH助手，by 阿丸AWan）二次开发'
 GAME_EXE = 'taskbarhero.exe'
 STEAM_APP_ID = '3678970'  # TaskbarHero 的 Steam 编号
@@ -823,6 +823,12 @@ POPUP_FATAL_RESTART_SECONDS = 15
 BOX_STALL_RESTART_SECONDS = 20 * 60
 # 游戏窗口连续这么久“未响应”，就直接结束它再重开（关窗口的消息它也收不到）
 HANG_RESTART_SECONDS = 120
+# 游戏弹了崩溃框（Fatal error）：不会自己好，等这么久就结束它
+FATAL_BOX_RESTART_SECONDS = 15
+# 刚打开的游戏要等主窗口出来这么久再接入；太早接入会撞上游戏自己的初始化，直接崩（2026-12-26 15:18）
+ATTACH_AFTER_WINDOW_SECONDS = 5
+# 一直看不到主窗口时，等这么久也接入
+ATTACH_WITHOUT_WINDOW_SECONDS = 60
 # 自动重启时，先正常关窗口让游戏自己存档退出；这么久还没退才强制结束
 CLOSE_WAIT_SECONDS = 20
 # 游戏退出后这么久还没看到云存档传完，就提示一次（不重开，继续等）
@@ -970,6 +976,7 @@ class Controller(threading.Thread):
         self.status_at = 0
         self.item_view = {}
         self.failed_pids = {}
+        self.new_pids = {}   # 还没接入的游戏进程：{pid: [第一次看到的时间, 窗口出来的时间]}
         self.restart_times = []
         self.restart_pending = None
         self.restart_gave_up = False
@@ -1008,8 +1015,9 @@ class Controller(threading.Thread):
                 self.tick(time.time())
         elif kind == 'hung':
             if self.enabled and not self.restart_pending:
-                self.drop(arg['inst'])
-                self.begin_restart(arg['inst'].pid, arg['watch'], arg['old_pids'], time.time())
+                if arg['inst']:
+                    self.drop(arg['inst'])
+                self.begin_restart(arg['pid'], arg['watch'], arg['old_pids'], time.time())
         elif kind == 'stop':
             self.enabled = False
             if self.restart_pending:
@@ -1053,8 +1061,20 @@ class Controller(threading.Thread):
             return set()
         return {p.pid for p in procs if p.name.lower() == GAME_EXE}
 
+    def ready_to_attach(self, pid, now):
+        """游戏刚打开时先等它把主窗口开出来，再接入。"""
+        seen = self.new_pids.setdefault(pid, [now, None])
+        if steam_cloud.fatal_box(pid):
+            return False
+        if seen[1] is None and steam_cloud.game_window_open(pid):
+            seen[1] = now
+        if seen[1] is not None:
+            return now - seen[1] >= ATTACH_AFTER_WINDOW_SECONDS
+        return now - seen[0] >= ATTACH_WITHOUT_WINDOW_SECONDS
+
     def tick(self, now):
         pids = self.game_pids()
+        self.new_pids = {pid: seen for pid, seen in self.new_pids.items() if pid in pids}
         for pid in list(self.instances):
             inst = self.instances[pid]
             if inst.detached or pid not in pids:
@@ -1067,8 +1087,11 @@ class Controller(threading.Thread):
         for pid in pids:
             if pid == closing or pid in self.instances or now < self.failed_pids.get(pid, 0):
                 continue
+            if not self.ready_to_attach(pid, now):
+                continue
             try:
                 self.instances[pid] = Instance(pid, self.log, self.js_source, self.history, self.trade_state)
+                self.new_pids.pop(pid, None)
                 self.log('已连接游戏进程 %d' % pid)
             except Exception as e:
                 self.failed_pids[pid] = now + 30
@@ -1148,18 +1171,24 @@ class Controller(threading.Thread):
         if not self.enabled or self.restart_pending or not self.cfg.get('autoRecoverGame', True):
             self.hung_since.clear()
             return
-        for pid, inst in list(self.instances.items()):
-            if inst.detached or not inst.started or not steam_cloud.window_hung(pid):
+        games = dict.fromkeys(list(self.new_pids))   # 还没接入的也要看：可能一打开就崩了
+        games.update(self.instances)
+        for pid, inst in games.items():
+            if inst and inst.detached:
+                self.hung_since.pop(pid, None)
+                continue
+            box = steam_cloud.fatal_box(pid)
+            if not box and not (inst and inst.started and steam_cloud.window_hung(pid)):
                 self.hung_since.pop(pid, None)
                 continue
             seconds = int(now - self.hung_since.setdefault(pid, now))
-            if seconds < HANG_RESTART_SECONDS:
+            if seconds < (FATAL_BOX_RESTART_SECONDS if box else HANG_RESTART_SECONDS):
                 continue
             self.hung_since.pop(pid)
-            reason = '游戏窗口 %d 秒没有响应' % seconds
+            reason = '游戏自己崩了（%s）' % box if box else '游戏窗口 %d 秒没有响应' % seconds
             if not self.restart_allowed(pid, reason, now):
                 continue
-            self.cmds.put(('hung', {'inst': inst, 'watch': steam_cloud.CloudWatch(STEAM_APP_ID),
+            self.cmds.put(('hung', {'pid': pid, 'inst': inst, 'watch': steam_cloud.CloudWatch(STEAM_APP_ID),
                                     'old_pids': self.game_pids() | {pid}}))
             self.kill_game(pid, reason)
 

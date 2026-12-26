@@ -149,6 +149,44 @@ def window_hung(pid):
     return bool(found)
 
 
+def _visible_windows(pid):
+    """这个进程的可见窗口：[(窗口类名, 标题)]。只读系统记着的名字，不给窗口发消息，窗口卡死也不会跟着卡。"""
+    user32 = ctypes.WinDLL('user32', use_last_error=True)
+    proc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    user32.EnumWindows.argtypes = [proc, wintypes.LPARAM]
+    user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+    user32.IsWindowVisible.argtypes = [wintypes.HWND]
+    for fn in (user32.GetClassNameW, user32.GetWindowTextW):
+        fn.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+    found = []
+
+    def visit(hwnd, _):
+        owner = wintypes.DWORD()
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(owner))
+        if owner.value == pid and user32.IsWindowVisible(hwnd):
+            name, title = ctypes.create_unicode_buffer(256), ctypes.create_unicode_buffer(256)
+            user32.GetClassNameW(hwnd, name, 256)
+            user32.GetWindowTextW(hwnd, title, 256)
+            found.append((name.value, title.value))
+        return True
+
+    user32.EnumWindows(proc(visit), 0)
+    return found
+
+
+def game_window_open(pid):
+    """游戏主窗口出来没有。Unity 先把脚本环境准备好才开窗口，窗口出来以后接入才安全。"""
+    return any(name == 'UnityWndClass' for name, _ in _visible_windows(pid))
+
+
+def fatal_box(pid):
+    """游戏弹的崩溃框标题（比如 Fatal error in GC），没有就是空字符串。这种框系统不算“未响应”，点确定游戏也就没了。"""
+    for name, title in _visible_windows(pid):
+        if name == '#32770' and title.lower().startswith('fatal error'):
+            return title
+    return ''
+
+
 def close_windows(pid):
     """给这个进程的可见窗口发关闭消息，等于点窗口的叉，让游戏自己存档退出。返回发了几个窗口。"""
     user32 = ctypes.WinDLL('user32', use_last_error=True)
