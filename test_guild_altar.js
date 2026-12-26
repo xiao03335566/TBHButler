@@ -3,11 +3,18 @@
 const test = require('node:test'), assert = require('node:assert'), fs = require('fs'), vm = require('vm'), path = require('path');
 const src = fs.readFileSync(path.join(__dirname, 'tbh_butler.js'), 'utf8');
 const start = src.indexOf('// ==== TBH Butler: 公会祭坛 ====');
-const end = src.indexOf('// ==== TBH Butler: 卡住的任务自己松开 ====', start);
+const end = src.indexOf('// ==== TBH Butler: 自动打灵魂石 Boss ====', start);
 assert.ok(start > 0 && end > start);
 const MIN = 60000, HOUR = 60 * MIN, T0 = new Date(2026, 11, 24, 14, 0, 0).getTime();
 
-const NORMAL = { stageKey: 4309, stageType: 0, name: '折磨 3-9' }, PLAGUE = { stageKey: 9020, stageType: 2, name: '瘟疫 20 层' }, BOSS = { stageKey: 193001, stageType: 9, name: '祭坛' };
+const NORMAL = { stageKey: 4309, stageType: 0, name: '折磨 3-9' }, PLAGUE = { stageKey: 9020, stageType: 2, difficulty: 3, stageNo: 20, name: '瘟疫 20 层' }, BOSS = { stageKey: 193001, stageType: 9, name: '祭坛' };
+// 自动地图那条路：开传送门选层进去。manual 才会在自动地图关着时也走
+function plague(w, x, record) {
+    assert.deepEqual([x.manual, x.difficulty, x.targetStageNo, x.expectedStageKey], [true, 3, 20, w.stage.stageKey]);
+    w.c.g_autoPlagueSwitchQueued = false;
+    w.returns.push(record);
+    if (!w.stuck) w.stage = PLAGUE;
+}
 function world(cfg, opts) {
     const w = Object.assign({ stage: NORMAL, settling: false, helpers: [], helpStatus: 2, allow: 1, enterCode: 0, party: [601, 401, 201], challenges: [],
         guildReady: true, guildLoads: 0, guildAnswers: true, helpLoads: 0, fightMs: 2 * MIN, reserving: 0, plagueOkAt: 0, returns: [], record: true, passes: 0, now: T0, logs: [], stones: [], busyByte: 0, claiming: 0, loadedAt: T0 - HOUR, loads: 0, claims: [], inGuild: 1,
@@ -18,9 +25,9 @@ function world(cfg, opts) {
         tbhNewBuild: () => w.newBuild, ensureUpdateHook: () => true, automationCycleBusy: () => w.other, liteSynthesisBusy: () => false,
         sharedGameActionWaiting: () => false, runAutomationCyclePass: () => { w.passes++; return 15000; }, startLoop: () => 'ok', il2cppString: p => p || '',
         enqueueBoxOpen: () => 'queued', bossReturnActionBusy: () => w.settling, Memory: { alloc: () => ({ writeS32() {} }) }, ptr: x => x,
-        g_instantKillEnabled: false, g_godModeEnabled: false, g_waveLockEnabled: false, g_autoPlagueMapEnabled: false, g_bossReturnDispatching: false,
+        g_instantKillEnabled: false, g_godModeEnabled: false, g_waveLockEnabled: false, g_autoPlagueMapEnabled: false, g_bossReturnDispatching: false, g_autoPlagueUiRoute: null, g_autoPlagueSwitchQueued: false, g_autoPlaguePortalCloseQueued: false, liteMapSafeAt: () => 0,
         currentAutoBossStage: () => w.stage, liteStageName: s => s.name, resolveAutoBossStageBridge: () => ({ cacheByKey: { fn: k => k },
-            validatePlague: { fn: () => (w.now < w.plagueOkAt ? 7 : 0) }, returnScene: { fn: k => { w.returns.push([k, w.now]); w.stage = PLAGUE; } } }),
+            validatePlague: { fn: () => (w.now < w.plagueOkAt ? 7 : 0) }, returnScene: { fn: () => assert.fail('neg 进不了瘟疫') } }),
         isBadPtr: p => !p, Interceptor: { attach: (p, cb) => { w.toast = t => cb.onEnter([t]); return {}; } },
     });
     vm.runInContext(src.slice(start, end), c);
@@ -50,7 +57,7 @@ function world(cfg, opts) {
     w.run = ms => { const until = w.now + ms; for (;;) {
         if (w.stage === BOSS && w.now >= w.fightEnd) w.onEnd();
         const next = c.runAutomationCyclePass();
-        while (c.g_queue.length) c.liteProcessAltar(c.g_queue.shift());
+        while (c.g_queue.length) { const x = c.g_queue.shift(); x.action === 'autoPlagueStageSwitch' ? plague(w, x, [x.targetStageKey, w.now]) : c.liteProcessAltar(x); }
         if (w.now + next > until) { w.now = until; return; }
         w.now += next; } };
     return w;

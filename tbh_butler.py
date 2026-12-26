@@ -17,9 +17,10 @@ from tkinter import ttk
 import frida
 
 import steam_cloud
+import tray
 
 APP_NAME = 'TBH小管家'
-VERSION = '1.0.22'
+VERSION = '1.0.23'
 CREDIT = '基于 buguniaoOVO/TBHHelper（TBH助手，by 阿丸AWan）二次开发'
 GAME_EXE = 'taskbarhero.exe'
 STEAM_APP_ID = '3678970'  # TaskbarHero 的 Steam 编号
@@ -48,7 +49,11 @@ CATEGORIES = [('equipment', '装备'), ('accessory', '首饰'), ('material', '�
 PLAGUE_DIFFICULTIES = ['噩梦', '地狱', '折磨']  # 对应游戏里的 1/2/3
 STAGE_DIFFICULTIES = ['普通', '噩梦', '地狱', '折磨']  # 对应游戏里的 0/1/2/3
 
-# 小管家不提供的功能，启动时一律强制关闭
+# 自动打 Boss 用的灵魂石：(游戏内脚本里的名字, 文字)，按先打谁排
+BOSS_TARGETS = [('torment', '折磨'), ('tormentPlague', '瘟疫折磨'), ('hell', '地狱'), ('hellPlague', '瘟疫地狱'),
+                ('nightmare', '噩梦'), ('nightmarePlague', '瘟疫噩梦'), ('normal', '普通')]
+
+# 小管家不提供的功能，启动时一律强制关闭（autoBoss 是原版的打 Boss，这里换成了自己写的 liteBoss）
 FORCED_OFF = {
     'autoBoss': False,
     'autoHalloweenEvent': False, 'instantKill': False,
@@ -80,6 +85,10 @@ DEFAULTS = {
     'guildAltar': True,
     'guildAltarIntervalMinutes': 90,
     'guildAltarFight': True,
+    # 自动打 Boss：不沿用原版的 autoBoss，免得更新后自己开始用灵魂石
+    'bossFight': False,
+    'bossTargets': {key: True for key, _ in BOSS_TARGETS},
+    'bossKeepStones': 0,
     'corrosionCategoryRules': {
         'equipment': {'enabled': True, 'maxGrade': 6},
         'accessory': {'enabled': True, 'maxGrade': 4},
@@ -114,6 +123,7 @@ DEFAULTS = {
     'scanIntervalSeconds': 15,
     'scanJitterSeconds': 3,
     'autoStart': False,
+    'minimizeToTray': False,
     # 自动交易船：把物品放进游戏的交易船，冷却结束后进 Steam 库存
     'autoTradeShip': False,
     'autoTradeShipIntervalMinutes': 3,
@@ -180,7 +190,7 @@ def load_config():
             merged[key] = cfg[key]
         elif key in legacy:
             merged[key] = legacy[key]
-    for key in ('categories', 'maxGrades'):
+    for key in ('categories', 'maxGrades', 'bossTargets'):
         value = json.loads(json.dumps(DEFAULTS[key]))
         value.update(legacy.get(key) or {})
         value.update(cfg.get(key) or {})
@@ -306,6 +316,11 @@ def runtime_config(cfg, trade_state=None, crafted_uids=()):
     out['liteAltar'] = bool(cfg.get('guildAltar', True))
     out['liteAltarFight'] = out['liteAltar'] and bool(cfg.get('guildAltarFight', True))
     out['liteAltarIntervalMinutes'] = max(30, min(720, int(cfg.get('guildAltarIntervalMinutes', 90))))
+    # 自动打 Boss：灵魂石比要留的多就去打 3-10
+    targets = cfg.get('bossTargets') or {}
+    out['liteBoss'] = bool(cfg.get('bossFight'))
+    out['liteBossTargets'] = [key for key, _ in BOSS_TARGETS if targets.get(key, True)]
+    out['liteBossKeep'] = max(0, int(cfg.get('bossKeepStones', 0)))
     out['normalStageKey'] = ((int(cfg.get('normalDifficulty', 3)) + 1) * 1000 +
                              int(cfg.get('normalAct', 3)) * 100 + int(cfg.get('normalStage', 9)))
     # 交易船：一次检查放一件，按价格从高到低；不设价格上限
@@ -795,7 +810,7 @@ class TradeState:
             self._save()
 
 
-LOG_CHANNELS = ('[自动合成]', '[自动存仓]', '[自动腐蚀]', '[自动开箱]', '[自动地图]', '[自动周期]', '[自动交易船]', '[自动制作]', '[公会祭坛]')
+LOG_CHANNELS = ('[自动合成]', '[自动存仓]', '[自动腐蚀]', '[自动开箱]', '[自动地图]', '[自动周期]', '[自动交易船]', '[自动制作]', '[公会祭坛]', '[自动打Boss]')
 LOG_KEYWORDS = ('合成', '存仓', '腐蚀', '开箱', '失败', '错误', '不可用', '等待游戏登录')
 SYNTH_PAUSE_RESTART_SECONDS = 600
 CUBE_NOT_READY_SECONDS = 60   # 刚登录时魔方还没加载好，隔 1 分钟再接；5 次还不行就按 10 分钟一次
@@ -1359,6 +1374,9 @@ class App(tk.Tk):
             box.bind('<<ComboboxSelected>>', lambda e: self.update_synth_hint())
         self.update_synth_hint()
         self.protocol('WM_DELETE_WINDOW', self.on_close)
+        self.tray = tray.Tray('%s v%s' % (APP_NAME, VERSION), ico)
+        self.bind('<Unmap>', self.on_minimize)
+        self.after(200, self.pump_tray)
         self.after(300, self.pump)
 
     # ---------- 界面 ----------
@@ -1384,7 +1402,8 @@ class App(tk.Tk):
         ttk.Button(top, text='开始', command=self.on_start).pack(side='left')
         ttk.Button(top, text='停止', command=self.on_stop).pack(side='left', padx=6)
         ttk.Button(top, text='保存并应用设置', command=self.on_apply).pack(side='left')
-        self.check(top, 'autoStart', '打开就自动开始').pack(side='left', padx=12)
+        self.check(top, 'autoStart', '打开就自动开始').pack(side='left', padx=(12, 6))
+        self.check(top, 'minimizeToTray', '最小化到托盘').pack(side='left', padx=(0, 12))
         ttk.Label(top, text='扫描额外随机等待 0～').pack(side='left')
         self.spin(top, 'scanJitterSeconds', 0, 10, 3).pack(side='left')
         ttk.Label(top, text='秒').pack(side='left')
@@ -1639,6 +1658,21 @@ class App(tk.Tk):
         self.trade_tree.pack(fill='both', expand=True, **pad)
 
     def build_stones(self, root, pad):
+        b = ttk.LabelFrame(root, text='自动打 Boss（用灵魂石打 3-10）')
+        b.pack(fill='x', **pad)
+        head = ttk.Frame(b)
+        head.grid(row=0, column=0, columnspan=7, sticky='w', **pad)
+        self.check(head, 'bossFight', '启用').pack(side='left')
+        ttk.Label(head, text='每种留').pack(side='left', padx=(16, 4))
+        self.spin(head, 'bossKeepStones', 0, 9999, 5).pack(side='left')
+        ttk.Label(head, text='个不用，多出来的才打').pack(side='left', padx=4)
+        for i, (key, name) in enumerate(BOSS_TARGETS):
+            ttk.Checkbutton(b, text=name, variable=self.var(
+                'boss_' + key, 'bool', bool(self.cfg['bossTargets'].get(key, True)))).grid(row=1, column=i, sticky='w', **pad)
+        ttk.Label(b, foreground='#666', wraplength=800, text=(
+            '每打一次用 1 个灵魂石，不可交易的先用。从左到右一种一种打，打完回到原来的关卡（开着自动地图就由它决定）。'
+            '难度没解锁的跳过；连着 2 次没掉章节首领宝箱就当打不过，那一种先停。改完点“保存并应用设置”。')).grid(
+            row=2, column=0, columnspan=7, sticky='w', **pad)
         f = ttk.LabelFrame(root, text='自动制作丰饶灵魂石（进资源圣所用）')
         f.pack(fill='x', **pad)
         self.check(f, 'craftAbundance', '材料够就做，难度').grid(row=0, column=0, sticky='w', **pad)
@@ -1763,7 +1797,7 @@ class App(tk.Tk):
     def collect(self):
         cfg = dict(self.cfg)
         for key, v in self.vars.items():
-            if key.startswith(('rule_', 'cat_')):
+            if key.startswith(('rule_', 'cat_', 'boss_')):
                 continue
             try:
                 cfg[key] = v.get()
@@ -1779,6 +1813,7 @@ class App(tk.Tk):
         cfg['categories'] = {key: bool(self.vars['cat_' + key].get()) for key, _ in SYNTH_CATEGORIES}
         cfg['maxGrades'] = {key: self.synth_grade_boxes[key].current() for key, _ in SYNTH_CATEGORIES}
         _, cfg['sameLevelSynthesis'], cfg['crossLevelSynthesis'], _ = SYNTH_LEVEL_MODES[max(0, self.synth_level_box.current())]
+        cfg['bossTargets'] = {key: bool(self.vars['boss_' + key].get()) for key, _ in BOSS_TARGETS}
         cfg['craftMaxGrade'] = max(0, self.craft_grade_box.current())
         cfg['corrosionCraftedMaxGrade'] = max(0, self.crafted_grade_box.current())
         cfg['craftAbundanceDifficulty'] = max(0, self.stone_box.current())
@@ -1852,6 +1887,11 @@ class App(tk.Tk):
             self.logger('公会祭坛：每 %d 分钟看一次，%s，到领奖时间 1 分钟后自动领' % (
                 runtime_config(cfg)['liteAltarIntervalMinutes'], '没打过的 Boss 自动去打，带公会助战' if cfg.get('guildAltarFight') else 'Boss 自己打'))
 
+        if cfg.get('bossFight'):
+            names = [name for key, name in BOSS_TARGETS if cfg['bossTargets'][key]]
+            self.logger('自动打 Boss：%s，每种留 %d 个灵魂石，多出来的去打 3-10' % (
+                '、'.join(names) or '一种都没选，不会打', runtime_config(cfg)['liteBossKeep']))
+
     def on_stop(self):
         self.ctl.cmds.put(('stop', None))
 
@@ -1865,8 +1905,29 @@ class App(tk.Tk):
             self.collect()
         except Exception:
             pass
+        self.tray.hide()
         self.ctl.cmds.put(('quit', None))
         self.after(800, self.destroy)
+
+    def on_minimize(self, event):
+        """勾了“最小化到托盘”：最小化时从任务栏拿掉，只留托盘图标。图标放不出来就照旧留在任务栏。"""
+        if event.widget is self and self.state() == 'iconic' and self.vars['minimizeToTray'].get() and self.tray.show():
+            self.withdraw()
+
+    def show_window(self):
+        self.deiconify()
+        self.lift()
+        self.focus_force()
+        self.tray.hide()
+
+    def pump_tray(self):
+        try:
+            while True:
+                name = self.tray.events.get_nowait()
+                {'show': self.show_window, 'start': self.on_start, 'stop': self.on_stop, 'quit': self.on_close}[name]()
+        except queue.Empty:
+            pass
+        self.after(200, self.pump_tray)
 
     def pump(self):
         lines = []
@@ -1911,7 +1972,7 @@ class App(tk.Tk):
                 rows.append('  合成已暂停：%s' % syn['paused'])
             ms = s.get('materialStash') or {}
             for label, part in (('合成', syn), ('存仓', dep), ('材料箱', ms), ('腐蚀', cor), ('开箱', box), ('地图', plague),
-                                ('交易船', trade), ('制作', craft), ('祭坛', s.get('altar') or {})):
+                                ('交易船', trade), ('制作', craft), ('祭坛', s.get('altar') or {}), ('打 Boss', s.get('boss') or {})):
                 if part.get('last'):
                     last = str(part['last'])
                     rows.append('  %s：%s' % (label, last[len(label) + 1:] if last.startswith(label + '：') else last))
@@ -1932,4 +1993,5 @@ class App(tk.Tk):
 
 
 if __name__ == '__main__':
-    App().mainloop()
+    if not tray.show_hidden_app():   # 藏在托盘里的那个还在跑就叫它出来，不开第二个抢着操作
+        App().mainloop()

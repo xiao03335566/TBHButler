@@ -160,6 +160,7 @@ rpc.exports.litestatus = function () {
         trade: { enabled: !!g_autoTradeShipEnabled, count: g_tradeShipCount,
             last: g_autoTradeShipEnabled ? String(g_lastTradeShipResult || '') : '',
             prices: g_marketPriceItemCount, protectedKeys: g_liteTrade.protectedKeys },
+        boss: { enabled: !!g_liteBoss.enabled, count: g_liteBoss.count, last: g_liteBoss.last },
         altar: { enabled: !!g_liteAltar.enabled, count: g_liteAltar.count, fought: g_liteAltar.fought, last: g_liteAltar.last },
         craft: { enabled: !!g_liteCraft.enabled, count: g_liteCraft.count, last: g_liteCraft.last,
             busy: liteCraftBusy() },
@@ -2602,12 +2603,9 @@ function liteAltarFightEnter(o, w, waited, s) {
     b.challenge.fn(o.presenter, s.slot, pick ? pick.row.idPtr : ptr(0), pick ? pick.index : -1, party.array, b.challenge.mi);
 }
 
-function liteAltarFightBack(w, waited) {
+// 打完回原来的关卡；祭坛 Boss 和灵魂石 Boss 共用。done(要说的话) 表示不用再管了
+function liteFightBack(w, waited, done, log) {
     var stage = liteAltarStage(), origin = w.origin, now = Date.now();
-    function done(text) {
-        g_liteAltar.wait = null;
-        if (text) liteAltarLog(text + '。');
-    }
     if (!stage) { if (waited > LITE_ALTAR_FIGHT.backTimeoutMs) done('打完后一直读不到当前关卡'); return; }
     if (!origin) return done('');
     if (stage.stageKey === origin.stageKey) {
@@ -2624,27 +2622,32 @@ function liteAltarFightBack(w, waited) {
         if (waited > 15000) done('打完后游戏停在 ' + liteStageName(stage) + '，原来在 ' + liteStageName(origin));
         return;
     }
-    // 从瘟疫进场的，游戏只会退回普通关卡，要自己回瘟疫；刚换过关有冷却，等它过去
-    if (waited > LITE_ALTAR_FIGHT.backTimeoutMs || (w.backTries || 0) >= 3 && now > w.backNextAt)
+    // 从瘟疫进场的，游戏只会退回普通关卡，要自己回瘟疫。
+    // 直接调切场景的 neg 进不了瘟疫（2026-12-26 实测三次都没动），走自动地图那条：开传送门、选层、点进入
+    if (g_autoPlagueUiRoute || g_autoPlagueSwitchQueued || g_autoPlaguePortalCloseQueued) return;
+    if (waited > LITE_ALTAR_FIGHT.backTimeoutMs || (w.backTries || 0) >= 3 && now >= w.backNextAt)
         return done('没能回到 ' + liteStageName(origin) + '，现在在 ' + liteStageName(stage) + '，请自己切一下');
-    if (now < (w.backNextAt || 0) || liteAltarOthersBusy() || bossReturnActionBusy()) return;
+    if (now < (w.backNextAt || 0) || now < liteMapSafeAt() || liteAltarOthersBusy() || bossReturnActionBusy()) return;
     var bridge = resolveAutoBossStageBridge(), cache = bridge.cacheByKey.fn(origin.stageKey, bridge.cacheByKey.mi);
     var code = bridge.validatePlague.fn(cache, bridge.validatePlague.mi) | 0;
     if (code !== 0) {
-        if (!w.backSaid) { w.backSaid = true; liteAltarLog('打完了，等瘟疫之地能进了再回 ' + liteStageName(origin) + '。'); }
+        if (!w.backSaid) { w.backSaid = true; log('打完了，等瘟疫之地能进了再回 ' + liteStageName(origin)); }
         w.backNextAt = now + 10000;
         return;
     }
     w.backTries = (w.backTries || 0) + 1;
-    w.backNextAt = now + 20000;
-    g_bossReturnDispatching = true;
-    try { bridge.returnScene.fn(origin.stageKey, 1, bridge.returnScene.mi); }
-    finally { g_bossReturnDispatching = false; }
+    w.backNextAt = now + 30000;
+    g_autoPlagueSwitchQueued = true;
+    g_queue.push({ action: 'autoPlagueStageSwitch', difficulty: origin.difficulty, targetStageNo: origin.stageNo,
+        targetStageKey: origin.stageKey, expectedStageKey: stage.stageKey, retryCount: 0, manual: true, at: now });
 }
 
 function liteAltarFightPoll(o, w) {
     var a = g_liteAltar, F = LITE_ALTAR_FIGHT, waited = Date.now() - w.at;
-    if (w.kind === 'back') return liteAltarFightBack(w, waited);
+    if (w.kind === 'back') return liteFightBack(w, waited, function (text) {
+        a.wait = null;
+        if (text) liteAltarLog(text + '。');
+    }, function (text) { liteAltarLog(text + '。'); });
     if (w.kind === 'fight') {
         if (!liteAltarInBoss()) return liteAltarStep(w, 'after');
         if (waited > F.pauseMs && !w.longSaid) { w.longSaid = true; liteAltarLog(w.name + '：打了 15 分钟还没结束，别的活先恢复。'); }
@@ -2746,6 +2749,298 @@ startLoop = function (configJson) {
     a.said = '';
     a.nextCheckAt = Date.now() + LITE_ALTAR.firstCheckMs;
     return liteAltarStartLoop.apply(this, arguments);
+};
+"""
+
+BOSS_JS = r"""
+// ==== TBH Butler: 自动打灵魂石 Boss ====
+// 默认关。灵魂石比“每种留 N 个”多就去打 3-10，打完回原来的关卡。
+// 游戏的进场方法 ndu 自己不检查条件，调了就扣灵魂石，所以进场前把点关卡时的检查照做一遍；
+// 没进去也算用掉了，隔很久才再试，最多两次。
+var LITE_BOSS = {
+    methods: {
+        unlocked: { rva: 0x99dc90, className: 'zn', methodName: 'neq', argCount: 1, result: 'System.Boolean', params: ['System.Int32'] },
+        plagueUnlocked: { rva: 0x954120, className: 'PlaguelandsController', methodName: 'mga', argCount: 1, result: 'System.Boolean', params: ['StageCache'] },
+        guarded: { rva: 0xf2a380, className: 'StageBoxRequestAbuseGuard', methodName: 'jaa', argCount: 1, result: 'System.Boolean', params: ['System.Single'] },
+        switching: { rva: 0x8b7710, className: 'StageManager', methodName: 'kof', argCount: 0, result: 'System.Boolean', params: [] }
+    },
+    checkMs: 60000, gapMs: 10000, fullCheckMs: 15000, laterMs: 5 * 60000, enterTimeoutMs: 3 * 60000, enteringTimeoutMs: 60000,
+    failMs: 30 * 60000, noChestMs: 60 * 60000, pauseMs: 15 * 60000, fightTimeoutMs: 60 * 60000, chestMs: 5000
+};
+var g_liteBoss = { enabled: false, targets: [], keep: 0, queued: false, nextCheckAt: 0, wait: null, skip: {}, misses: {}, failures: 0,
+    count: 0, last: '', asking: false, bridge: null };
+
+function liteBossLog(text) { if (g_liteBoss.last !== text) channelLog('自动打Boss', text + '。'); g_liteBoss.last = text; }
+function liteBossStageName(name) { return AUTO_BOSS_TARGETS[name].name + ' 3-10'; }
+
+function liteBossBridge() {
+    if (g_liteBoss.bridge) return g_liteBoss.bridge;
+    var b = liteAltarResolve(LITE_BOSS.methods), zn = findClassByEnumeratedName('', 'zn'), plague = findClassByEnumeratedName('', 'Plaguelands');
+    b.unlocked.fn = new NativeFunction(b.unlocked.ptr, 'bool', ['int', 'pointer']);
+    b.plagueUnlocked.fn = new NativeFunction(b.plagueUnlocked.ptr, 'bool', ['pointer', 'pointer', 'pointer']);
+    b.guarded.fn = new NativeFunction(b.guarded.ptr, 'bool', ['pointer', 'pointer', 'pointer']);
+    b.switching.fn = new NativeFunction(b.switching.ptr, 'bool', ['pointer', 'pointer']);
+    if (isBadPtr(zn) || runtimeClassFields(zn).fields.bxel !== 0x150 ||
+        isBadPtr(plague) || runtimeClassFields(plague).fields[tbhName('birr')] !== 0x10) throw new Error('关卡切换标记和这版游戏对不上');
+    b.changing = il2cpp.classGetStaticFieldData(zn).add(0x150);
+    b.plague = il2cpp.classGetStaticFieldData(plague).add(0x10);
+    g_liteBoss.bridge = b;
+    return b;
+}
+function liteBossOnly(className) {
+    var o = findObjectsOfType(classInfo('TaskbarHero', className).klass)[0];
+    if (isBadPtr(o)) throw new Error('找不到游戏里的 ' + className);
+    return o;
+}
+// 点关卡时游戏先看的三样：正在切关卡、换场景没完、宝箱请求太频繁被拦
+function liteBossGameBusy() {
+    var b = liteBossBridge();
+    return b.changing.readU8() !== 0 || !!b.switching.fn(liteBossOnly('StageManager'), b.switching.mi) ||
+        !!b.guarded.fn(liteBossOnly('StageBoxRequestAbuseGuard'), Memory.alloc(8), b.guarded.mi);
+}
+function liteBossUnlocked(t) {
+    var b = liteBossBridge();
+    if (t.stageType === 1) return !!b.unlocked.fn(t.stageKey, b.unlocked.mi);
+    var controller = b.plague.readPointer();
+    return !isBadPtr(controller) && !!b.plagueUnlocked.fn(controller, t.cache, b.plagueUnlocked.mi);
+}
+
+// 这一关吃哪种灵魂石以游戏自己的表为准：新版一格里写两种，不可交易的和可交易的
+function liteBossTarget(name) {
+    var want = AUTO_BOSS_TARGETS[name], bridge = resolveAutoBossStageBridge();
+    var cache = bridge.cacheByKey.fn(want.stageKey, bridge.cacheByKey.mi), stage = readAutoBossStageInfo(cache);
+    if (!autoBossStageMatches(stage, want)) throw new Error(want.name + ' 3-10 和这版游戏对不上');
+    var keys = il2cppString(cache.add(0x10).readPointer().add(0x98).readPointer()).split(/\s+/).map(Number).filter(Boolean);
+    if (keys.indexOf(want.itemKey) < 0 || stage.soulStoneAmount < 1) throw new Error(want.name + ' 3-10 用的灵魂石和这版游戏对不上');
+    return { name: name, stageKey: want.stageKey, stageType: want.stageType, cache: cache, keys: keys, amount: stage.soulStoneAmount };
+}
+function liteBossRows() { return liteCraftScan(); }
+function liteBossStones(rows, keys) {
+    return rows.reduce(function (sum, row) {
+        if (keys.indexOf(Number(row.itemKey)) < 0 || row.locked || row.serverPending || row.deletedInServer) return sum;
+        return sum + (row.sources || []).reduce(function (n, s) {
+            return ['背包', '仓库', '材料仓库'].indexOf(s.source) < 0 ? n : n + (Number(s.quantity) || 1);
+        }, 0);
+    }, 0);
+}
+// 下一个该打的：按设置的顺序，灵魂石有多、难度解锁了、没在停着
+function liteBossPick() {
+    var a = g_liteBoss, now = Date.now(), rows = null;
+    for (var i = 0; i < a.targets.length; i++) {
+        var name = a.targets[i];
+        if (a.skip[name] > now) continue;
+        var t = liteBossTarget(name);
+        rows = rows || liteBossRows();
+        t.stones = liteBossStones(rows, t.keys);
+        if (t.stones - t.amount < a.keep) continue;
+        if (!liteBossUnlocked(t)) {
+            a.skip[name] = Infinity;
+            liteBossLog(liteBossStageName(name) + ' 还没解锁，跳过；解锁后点一次“开始”再看');
+            continue;
+        }
+        return t;
+    }
+    return null;
+}
+
+// 章节首领宝箱：记下每个的编号和数量，多出来的就是新掉的
+function liteBossChests() {
+    var out = {};
+    (scanBoxSnapshot().entries || []).forEach(function (e) {
+        if (Number(e.type) === 2 && Number(e.quantity) > 0) out[e.contentType + ':' + e.uniqueId] = Number(e.quantity);
+    });
+    return out;
+}
+function liteBossCountChests(w) {
+    var now = liteBossChests();
+    Object.keys(now).forEach(function (id) {
+        w.chests += Math.max(0, now[id] - (w.seen[id] || 0));
+        w.seen[id] = Math.max(now[id], w.seen[id] || 0);
+    });
+}
+
+function liteBossStep(w, kind) { w.kind = kind; w.at = Date.now(); }
+// 从准备进场到打完，别的活都停；两次之间和等开箱时放开
+function liteBossHolding() {
+    var w = g_liteBoss.wait;
+    return !!w && (w.kind === 'enter' ? !w.rest : w.kind === 'entering' || w.kind === 'after' ||
+        (w.kind === 'fight' && Date.now() - w.at < LITE_BOSS.pauseMs));
+}
+function liteBossMapMoving() {
+    return !!(g_autoPlagueUiRoute || g_autoPlagueSwitchQueued || g_autoPlagueAwaitingStage || g_autoPlaguePortalCloseQueued ||
+        g_liteNormalRoute || g_liteNormalQueued || g_liteNormalAwait);
+}
+function liteBossOthersBusy() {
+    g_liteBoss.asking = true;
+    try { return !!(automationCycleBusy() || liteSynthesisBusy() || sharedGameActionWaiting() || bossReturnActionBusy()); }
+    finally { g_liteBoss.asking = false; }
+}
+function liteBossLeave(w, text, ms) {
+    g_liteBoss.nextCheckAt = Date.now() + ms;
+    if (text) liteBossLog(text);
+    if (w.fights) liteBossStep(w, 'back'); else g_liteBoss.wait = null;
+}
+
+function liteBossCheck() {
+    var a = g_liteBoss, stage = liteAltarStage();
+    a.nextCheckAt = Date.now() + LITE_BOSS.checkMs;
+    if (!stage || (stage.stageType !== 0 && stage.stageType !== 2)) { a.last = '等你回到普通关卡或瘟疫之地'; return; }
+    if (g_instantKillEnabled || g_godModeEnabled || g_waveLockEnabled) { a.last = '开着修改战斗的功能，不自动打'; return; }
+    if (!liteBossPick()) { a.last = '现在没有多出来的灵魂石可用'; return; }
+    a.wait = { kind: 'enter', at: Date.now(), origin: stage, fights: 0, rest: false, othersBusy: true, tryAt: 0 };
+    liteBossEnter(a.wait, 0);
+}
+function liteBossEnter(w, waited) {
+    var a = g_liteBoss, F = LITE_BOSS, now = Date.now();
+    if (!a.enabled) return liteBossLeave(w, '', F.checkMs);
+    if (now < w.tryAt) return;
+    w.rest = false;
+    w.othersBusy = liteBossOthersBusy();
+    var busy = w.othersBusy ? '别的活一直没做完' : liteBossMapMoving() || mapSwitchMutationBusy() || now < liteMapSafeAt() || liteBossGameBusy() ?
+        '游戏一直在切换关卡' : '';
+    if (busy) {
+        if (waited > F.enterTimeoutMs) liteBossLeave(w, busy + '，先不进场，5 分钟后再看', F.laterMs);
+        return;
+    }
+    var stage = liteAltarStage();
+    if (!stage || (stage.stageType !== 0 && stage.stageType !== 2)) return liteBossLeave(w, '现在不在普通关卡或瘟疫之地，先不打', F.laterMs);
+    if (!w.fights || stage.stageKey !== w.landed) { w.origin = stage; w.landed = 0; }   // 两次之间你换了关卡，就回你换的那关
+    var t = liteBossPick();
+    if (!t) return liteBossLeave(w, w.fights ? '多出来的灵魂石用完了，这次打了 ' + w.fights + ' 次' : '', F.checkMs);
+    var bridge = resolveAutoBossStageBridge(), code = bridge.validateEnter.fn(t.cache, bridge.validateEnter.mi) | 0;
+    if (code === 3) {
+        if (!g_autoOpenBoxes || waited > F.enterTimeoutMs) return liteBossLeave(w, '宝箱格子满了，进不了 Boss，开掉一些箱子再打', F.laterMs);
+        w.rest = true;   // 让自动开箱先腾地方
+        w.tryAt = now + F.fullCheckMs;
+        return;
+    }
+    if (code !== 0) {
+        a.skip[t.name] = now + F.failMs;
+        return liteBossLog(liteBossStageName(t.name) + ' 现在进不去（游戏返回 ' + code + '），30 分钟后再看');
+    }
+    var callback = nativeAutoBossEntryCallback(bridge);
+    w.target = t;
+    w.chests = 0;
+    w.seen = liteBossChests();
+    if (w.said !== t.name) { w.said = t.name; liteBossLog('去打 ' + liteBossStageName(t.name) + '，有 ' + t.stones + ' 个灵魂石'); }
+    recordMapSwitchDispatch();
+    liteBossStep(w, 'entering');
+    bridge.enterStage.fn(t.cache, callback, bridge.enterStage.mi);
+    liteBossEntering(w, 0);
+}
+function liteBossInside(w) { var s = liteAltarStage(); return !!s && s.stageKey === w.target.stageKey; }
+function liteBossEntering(w, waited) {
+    var a = g_liteBoss;
+    if (liteBossInside(w)) { a.failures = 0; return liteBossStep(w, 'fight'); }
+    if (waited <= LITE_BOSS.enteringTimeoutMs) return;
+    if (++a.failures >= 2) a.enabled = false;
+    liteBossLeave(w, liteBossStageName(w.target.name) + ' 没进去' + (a.enabled ? '，30 分钟后再试' : '，已经连着 2 次，先不自动打了；要再试请点“开始”'), LITE_BOSS.failMs);
+}
+function liteBossFight(w, waited) {
+    liteBossCountChests(w);
+    if (liteAltarStage() && !liteBossInside(w)) return liteBossStep(w, 'after');
+    if (waited > LITE_BOSS.fightTimeoutMs) {
+        g_liteBoss.wait = null;
+        g_liteBoss.nextCheckAt = Date.now() + LITE_BOSS.failMs;
+        liteBossLog(liteBossStageName(w.target.name) + ' 打了 1 小时还没结束，不再盯着');
+    }
+}
+function liteBossAfter(w, waited) {
+    var a = g_liteBoss, t = w.target, stage = liteAltarStage(), now = Date.now();
+    liteBossCountChests(w);
+    if (!stage || (!w.chests && waited < LITE_BOSS.chestMs)) return;
+    a.count++;
+    w.fights++;
+    w.landed = stage.stageKey;
+    a.misses[t.name] = w.chests ? 0 : (a.misses[t.name] || 0) + 1;
+    var text = '打完 ' + liteBossStageName(t.name) + '，' + (w.chests ? '掉了 ' + w.chests + ' 个章节首领宝箱' : '没掉章节首领宝箱') +
+        '，还剩 ' + (t.stones - t.amount) + ' 个灵魂石';
+    if (a.misses[t.name] >= 2) {
+        a.misses[t.name] = 0;
+        a.skip[t.name] = now + LITE_BOSS.noChestMs;
+        text += '；连着 2 次没掉，可能打不过，这一种停 1 小时';
+    }
+    liteBossLog(text);
+    w.rest = true;
+    w.tryAt = now + LITE_BOSS.gapMs;
+    liteBossStep(w, 'enter');
+}
+function liteBossPoll(w) {
+    var waited = Date.now() - w.at;
+    if (w.kind === 'enter') return liteBossEnter(w, waited);
+    if (w.kind === 'entering') return liteBossEntering(w, waited);
+    if (w.kind === 'fight') return liteBossFight(w, waited);
+    if (w.kind === 'after') return liteBossAfter(w, waited);
+    liteFightBack(w, waited, function (text) {
+        g_liteBoss.wait = null;
+        if (text) liteBossLog(text);
+    }, liteBossLog);
+}
+
+// 游戏主线程执行；错误自己处理，不落进原版通用错误分支
+function liteProcessBoss() {
+    var a = g_liteBoss;
+    a.queued = false;
+    if (!g_running || (!a.enabled && !a.wait)) return;
+    try { if (a.wait) liteBossPoll(a.wait); else liteBossCheck(); }
+    catch (e) {
+        a.wait = null;
+        a.nextCheckAt = Date.now() + LITE_BOSS.failMs;
+        if (++a.failures >= 2) a.enabled = false;
+        liteBossLog('出错：' + chineseError(e) + (a.enabled ? '；30 分钟后再试' : '；先不自动打了，要再试请点“开始”'));
+    }
+}
+
+// 脚本线程：只看时间、排任务
+function liteBossPass() {
+    var a = g_liteBoss;
+    if (!g_running || a.queued || (!a.enabled && !a.wait)) return;
+    if (!a.wait && (!a.targets.length || Date.now() < a.nextCheckAt || g_liteAltar.wait || liteCubeHold() || liteBossOthersBusy())) return;
+    if (!ensureUpdateHook()) return;
+    a.queued = true;
+    g_queue.push({ action: 'liteBoss', at: Date.now() });
+}
+
+var liteBossOrigCycleBusy = automationCycleBusy;
+automationCycleBusy = function () { return (!g_liteBoss.asking && liteBossHolding()) || liteBossOrigCycleBusy.apply(this, arguments); };
+var liteBossOrigBoxOpen = enqueueBoxOpen;
+enqueueBoxOpen = function () { return liteBossHolding() ? '正在打 Boss，打完再开' : liteBossOrigBoxOpen.apply(this, arguments); };
+// 两次之间不切地图；已经切到一半的让它切完
+var liteBossOrigMapPass = runAutoPlagueMapPass;
+runAutoPlagueMapPass = function () {
+    var w = g_liteBoss.wait;
+    return w && w.kind !== 'back' && !liteBossMapMoving() ? false : liteBossOrigMapPass.apply(this, arguments);
+};
+// 祭坛 Boss 等这边打完再打
+var liteBossOrigAltarNext = liteAltarFightNext;
+liteAltarFightNext = function () { return g_liteBoss.wait ? null : liteBossOrigAltarNext.apply(this, arguments); };
+
+var liteBossOrigCyclePass = runAutomationCyclePass;
+runAutomationCyclePass = function () {
+    var a = g_liteBoss, skip = liteBossHolding() && !(a.wait.kind === 'enter' && a.wait.othersBusy);
+    var next = skip ? 2000 : liteBossOrigCyclePass.apply(this, arguments);
+    liteBossPass();
+    if (!g_running || (!a.enabled && !a.wait)) return next;
+    if (a.wait || a.queued) return Math.min(next, 2000);
+    var left = a.nextCheckAt - Date.now();
+    return left > 0 ? Math.min(next, Math.max(500, left)) : next;
+};
+
+var liteBossStartLoop = startLoop;
+startLoop = function (configJson) {
+    var cfg = {}, a = g_liteBoss;
+    try { cfg = JSON.parse(configJson || '{}') || {}; } catch (e) {}
+    a.enabled = cfg.liteBoss === true && tbhNewBuild();
+    a.targets = (cfg.liteBossTargets || []).filter(function (name) { return AUTO_BOSS_TARGETS.hasOwnProperty(name); });
+    a.keep = Math.max(0, parseInt(cfg.liteBossKeep, 10) || 0);
+    // 正打着时改设置，这一次照样盯到打完、送回原来的关卡，所以不清 wait
+    a.queued = false;
+    a.skip = {};
+    a.misses = {};
+    a.failures = 0;
+    a.last = '';
+    a.nextCheckAt = Date.now() + 20000;
+    return liteBossStartLoop.apply(this, arguments);
 };
 """
 
@@ -2858,6 +3153,7 @@ NEW_BUILD_FOOTER = r"""
 var LITE_ORPHANS = [
     { name: '制作', actions: ['liteCraft'], on: function () { return g_liteCraft.queued; }, clear: function () { g_liteCraft.queued = false; } },
     { name: '公会祭坛', actions: ['liteAltar'], on: function () { return g_liteAltar.queued; }, clear: function () { g_liteAltar.queued = false; } },
+    { name: '自动打 Boss', actions: ['liteBoss'], on: function () { return g_liteBoss.queued; }, clear: function () { g_liteBoss.queued = false; } },
     { name: '材料箱', actions: ['liteMaterialSweep'], on: function () { return g_liteSweep.queued; }, clear: function () { g_liteSweep.queued = false; } },
     { name: '回普通图', actions: ['liteNormalStageSwitch'], on: function () { return g_liteNormalQueued; }, clear: function () { g_liteNormalQueued = false; } },
     { name: '传送门操作', actions: ['liteNormalUiRoute'], on: function () { return g_liteNormalRoute; }, clear: function () { liteCancelNormalRoute(); } },
@@ -3188,6 +3484,7 @@ def patch(src):
         "    if (!g_corrosionPending || (g_corrosionPending.response && Date.now() - g_corrosionPending.at < 180000)) return;\n    var pendingAge")
     # 开始时那行日志按类别写腐蚀范围，原版写的是没在用的统一品级
     rep("gradeZh(g_corrosionMaxGrade) + '及以下，'", "liteCorrosionRuleText() + '，'")
+    rep("'，自动打Boss=' + (g_autoBossEnabled ?", "'，自动打Boss=' + (g_liteBoss.enabled ?")
     rep("    batch.items = item.selectedItems.slice(0, g_threshold);\n",
         "    batch.items = item.selectedItems.slice(0, g_threshold);\n"
         "    if (batch.levelKey === LITE_TOP.key && liteTopHighs(batch.items) < LITE_TOP.need) {\n"
@@ -3209,6 +3506,8 @@ def patch(src):
         "                        liteProcessCraft(item);\n"
         "                    } else if (item.action === 'liteAltar') {\n"
         "                        liteProcessAltar(item);\n"
+        "                    } else if (item.action === 'liteBoss') {\n"
+        "                        liteProcessBoss();\n"
         "                    } else if (item.action === 'liteCraftReset') {\n"
         "                        liteProcessCraftReset(item);\n"
         "                    } else if (item.action === 'liteServerPopupOk') {\n"
@@ -3221,7 +3520,7 @@ def patch(src):
         '    g_cycleNextDueAt = Date.now() + scheduledDelay;')
     rep('g_boxSweepActive ? 2000 : g_boxScanIntervalMs',
         'g_boxSweepActive ? 2000 : g_boxScanIntervalMs + liteScanJitter()')
-    out = GATE_JS + '\n' + NEW_BUILD_JS + '\n' + src + '\n' + FOOTER_JS + '\n' + ALTAR_JS + '\n' + NEW_BUILD_FOOTER
+    out = GATE_JS + '\n' + NEW_BUILD_JS + '\n' + src + '\n' + FOOTER_JS + '\n' + ALTAR_JS + '\n' + BOSS_JS + '\n' + NEW_BUILD_FOOTER
     return patch_new_build(out)
 
 

@@ -13,7 +13,7 @@ function world() {
         w, Date: { now: () => w.now }, cycleLog: s => w.logs.push(s), channelLog() {}, chineseError: String,
         repairAutomationProgress: () => 'orig', ensureUpdateHook: () => true, g_running: true, g_activeAutomationAction: '', g_queue: [],
         startLoop() { c.g_queue = []; c.g_running = true; return '已启动'; }, stopLoop() { c.g_queue = []; c.g_running = false; return '已停止'; },
-        g_liteCraft: { queued: false }, g_liteAltar: { queued: false }, g_liteSweep: { queued: false }, g_liteNormalQueued: false, g_liteNormalRoute: null,
+        g_liteCraft: { queued: false }, g_liteAltar: { queued: false }, g_liteBoss: { queued: false }, g_liteSweep: { queued: false }, g_liteNormalQueued: false, g_liteNormalRoute: null,
         g_corrosionQueued: false, g_corrosionFinishQueued: false, g_corrosionPending: null, g_depositQueued: false, g_depositPending: null,
         g_depositRetryAt: 0, g_fullBackpackDepositRetryAt: 0, g_autoDepositUnsynthable: true, g_lastServerRequestAt: 0, g_liteNormalNextCheckAt: 0,
         g_synthesisBatchQueued: false, g_synthesisCleanupQueued: false, g_pendingSynthesisSignature: '', g_boxOpenInFlight: false, g_boxResultTimer: null,
@@ -29,12 +29,12 @@ function world() {
 
 test('标记立着、队列里没有任务：连着两次才松开，并写日志', () => {
     const w = world(), c = w.c;
-    c.g_liteCraft.queued = c.g_liteAltar.queued = c.g_liteSweep.queued = c.g_liteNormalQueued = c.g_corrosionQueued = c.g_depositQueued = true;
+    c.g_liteCraft.queued = c.g_liteAltar.queued = c.g_liteBoss.queued = c.g_liteSweep.queued = c.g_liteNormalQueued = c.g_corrosionQueued = c.g_depositQueued = true;
     assert.equal(w.minute(), 'orig');
     assert.ok(c.g_liteCraft.queued);
     w.minute();
-    assert.deepEqual([c.g_liteCraft.queued, c.g_liteAltar.queued, c.g_liteSweep.queued, c.g_liteNormalQueued, c.g_corrosionQueued, c.g_depositQueued], Array(6).fill(false));
-    assert.match(w.logs.join(), /制作、公会祭坛、材料箱、回普通图、腐蚀、存仓/);
+    assert.deepEqual([c.g_liteCraft.queued, c.g_liteAltar.queued, c.g_liteBoss.queued, c.g_liteSweep.queued, c.g_liteNormalQueued, c.g_corrosionQueued, c.g_depositQueued], Array(7).fill(false));
+    assert.match(w.logs.join(), /制作、公会祭坛、自动打 Boss、材料箱、回普通图、腐蚀、存仓/);
 });
 
 test('任务还在队列里、正在执行、中间好过一次：都不动', () => {

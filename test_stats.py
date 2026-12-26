@@ -120,3 +120,15 @@ def test_market_values_do_not_depend_on_basis(basis, priced):
 def test_synth_level_mode(cfg, mode):
     assert tbh_butler.synth_level_mode(cfg) == mode
     assert tbh_butler.synth_level_mode(dict(zip(('_', 'sameLevelSynthesis', 'crossLevelSynthesis', '_'), tbh_butler.SYNTH_LEVEL_MODES[mode]))) == mode
+
+
+@pytest.mark.parametrize('cfg,want', [
+    ({}, (False, [k for k, _ in tbh_butler.BOSS_TARGETS], 0)),
+    ({'bossFight': True, 'bossTargets': {'torment': False, 'normal': False}, 'bossKeepStones': 5},
+     (True, ['tormentPlague', 'hell', 'hellPlague', 'nightmare', 'nightmarePlague'], 5)),
+    # 原版那个开关不算数，免得更新后自己开始用灵魂石
+    ({'autoBoss': True}, (False, [k for k, _ in tbh_butler.BOSS_TARGETS], 0))])
+def test_boss_setting_reaches_script(cfg, want):
+    out = tbh_butler.runtime_config({**tbh_butler.DEFAULTS, **cfg})
+    assert (out['liteBoss'], out['liteBossTargets'], out['liteBossKeep']) == want
+    assert out['autoBoss'] is False
