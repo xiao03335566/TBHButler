@@ -3118,15 +3118,19 @@ startLoop = function (configJson) {
 
 LOADOUT_JS = r"""
 // ==== TBH Butler: 打 Boss 换装 ====
-// 进 Boss 前换上记下的那套圣物匣、圣物和技能，打完换回来。自动打、自己点进去的都换：
+// 进 Boss 前换上记下的那套圣物匣、圣物、装备（含饰品）和技能，打完换回来。自动打、自己点进去的都换：
 // 点关卡（zn.ndu）和祭坛“挑战”（bgh.psg）都挂了钩子，在游戏真正进场之前换；没赶上就进场后再换。
-// 圣物走存仓那个移动入口（tc.kcy），技能用游戏自带的技能预设，做法和点预设按钮（SkillPreset.xxi）一样。
+// 圣物和装备走存仓那个移动入口（tc.kcy），装备只认“当前选中的英雄”，所以换谁先选中谁，换完选回来。技能用游戏自带的技能预设，做法和点预设按钮（SkillPreset.xxi）一样。
 // 换之前先把原来那套写进文件，中途闪退、重启也换得回来。只有 2026-12-24 这版核对过。
 var LITE_LOADOUT = {
     methods: {
         worn: { rva: 0x962120, className: 'Relic', methodName: 'mld', argCount: 2, result: 'System.UInt64', params: ['TaskbarHero.ESlotType', 'System.Int32'] },
-        check: { rva: 0x966140, className: 'Relic', methodName: 'mmq', argCount: 1, result: 'TaskbarHero.ValidationResult', params: ['TaskbarHero.MoveRequest'] },
+        check: { rva: 0x8a9fc0, className: 'tc', methodName: 'kcz', argCount: 1, result: 'TaskbarHero.ValidationResult', params: ['TaskbarHero.MoveRequest'] },
         hero: { rva: 0x934ef0, className: 'xj', methodName: 'lpy', argCount: 1, result: 'zx', params: ['System.Int32'] },
+        heroName: { rva: 0x9b0870, className: 'zx', methodName: 'noc', argCount: 0, result: 'System.String', params: [] },
+        gearAt: { rva: 0x9b0b20, className: 'zx', methodName: 'noj', argCount: 1, result: 'System.UInt64', params: ['System.Int32'] },
+        picked: { rva: 0x934f60, className: 'xj', methodName: 'lpz', argCount: 0, result: 'zx', params: [] },
+        pick: { rva: 0x935370, className: 'xj', methodName: 'lqc', argCount: 1, result: 'System.Void', params: ['zx'] },
         presetIndex: { rva: 0x9b0730, className: 'zx', methodName: 'nnx', argCount: 0, result: 'System.Int32', params: [] },
         setPresetIndex: { rva: 0x9b3140, className: 'zx', methodName: 'npe', argCount: 1, result: 'System.Void', params: ['System.Int32'] },
         skillAt: { rva: 0x9b0970, className: 'zx', methodName: 'nog', argCount: 1, result: 'System.Int32', params: ['System.Int32'] },
@@ -3137,10 +3141,11 @@ var LITE_LOADOUT = {
         savePreset: { rva: 0xceff80, className: 'SkillPreset', methodName: 'xxw', argCount: 2, result: 'System.Void', params: ['zx', 'System.Int32'] },
         loadPreset: { rva: 0xcf02b0, className: 'SkillPreset', methodName: 'xxx', argCount: 2, result: 'System.Void', params: ['zx', 'System.Int32'] }
     },
-    boxType: 7, relicType: 8, boxes: 2, sockets: 8,
-    graceMs: 60000, outMs: 8000, retryMs: 60000, maxTries: 2
+    boxType: 7, relicType: 8, gearType: 5, boxes: 2, sockets: 8,
+    gearNames: ['武器', '副手', '头盔', '铠甲', '手套', '鞋子', '项链', '耳环', '戒指', '护腕'],
+    graceMs: 60000, outMs: 2000, retryMs: 60000, maxTries: 2
 };
-var g_liteLoadout = { enabled: false, sets: {}, account: '', boss: null, saved: null, after: null, on: false, dir: '', file: '', loaded: false, keep: {}, queued: false, mover: null,
+var g_liteLoadout = { enabled: false, sets: {}, account: '', boss: null, saved: null, after: null, on: false, hold: false, dir: '', file: '', loaded: false, keep: {}, queued: false, mover: null,
     wornAt: 0, seen: false, outAt: 0, retryAt: 0, tries: 0, triedAt: 0, count: 0, last: '', bridge: null, hooks: null, hookAt: 0 };
 
 function liteLoadoutLog(text) { if (g_liteLoadout.last !== text) channelLog('Boss换装', text + '。'); g_liteLoadout.last = text; }
@@ -3150,7 +3155,11 @@ function liteLoadoutBridge() {
     var b = liteAltarResolve(LITE_LOADOUT.methods);
     b.worn.fn = new NativeFunction(b.worn.ptr, 'uint64', ['int', 'int', 'pointer']);
     // 返回 16 字节的结构，第一个参数是放它的地方
-    b.check.fn = new NativeFunction(b.check.ptr, 'pointer', ['pointer', 'pointer', 'pointer']);
+    b.check.fn = new NativeFunction(b.check.ptr, 'pointer', ['pointer', 'pointer', 'pointer', 'pointer']);
+    b.heroName.fn = new NativeFunction(b.heroName.ptr, 'pointer', ['pointer', 'pointer']);
+    b.gearAt.fn = new NativeFunction(b.gearAt.ptr, 'uint64', ['pointer', 'int', 'pointer']);
+    b.picked.fn = new NativeFunction(b.picked.ptr, 'pointer', ['pointer']);
+    b.pick.fn = new NativeFunction(b.pick.ptr, 'void', ['pointer', 'pointer']);
     b.hero.fn = new NativeFunction(b.hero.ptr, 'pointer', ['int', 'pointer']);
     b.presetIndex.fn = new NativeFunction(b.presetIndex.ptr, 'int', ['pointer', 'pointer']);
     b.setPresetIndex.fn = new NativeFunction(b.setPresetIndex.ptr, 'void', ['pointer', 'int', 'pointer']);
@@ -3171,6 +3180,16 @@ function liteLoadoutHero(key) {
     var m = liteLoadoutBridge().hero, zx = m.fn(key, m.mi);
     return isBadPtr(zx) ? null : zx;
 }
+function liteLoadoutHeroName(zx) { var m = liteLoadoutBridge().heroName; return il2cppString(m.fn(zx, m.mi)) || '有个英雄'; }
+function liteLoadoutPicked() { var m = liteLoadoutBridge().picked, zx = m.fn(m.mi); return isBadPtr(zx) ? null : zx; }
+function liteLoadoutPick(zx) { var m = liteLoadoutBridge().pick; m.fn(zx, m.mi); }
+// 英雄身上的装备和饰品，按格子；空的是 '0'。前 10 格在用，后面的一直是空的，照样记
+function liteLoadoutGear(zx) {
+    var m = liteLoadoutBridge().gearAt, n = zx.add(0x148).readPointer().add(0x18).readS32(), out = [];
+    if (n < 10 || n > 16) throw new Error('英雄的装备栏对不上');
+    for (var i = 0; i < n; i++) out.push(m.fn(zx, i, m.mi).toString());
+    return out;
+}
 function liteLoadoutPreset(zx) { var m = liteLoadoutBridge().presetIndex; return m.fn(zx, m.mi); }   // 没选过是 -1
 // 身上装着的技能，按栏位；空的是 -1。存档里那份要等下次存档才更新，不能拿来核对
 function liteLoadoutSkills(zx, count) {
@@ -3180,9 +3199,9 @@ function liteLoadoutSkills(zx, count) {
     return out;
 }
 
-// 现在身上这一套：{ boxes: 两个圣物匣, sockets: 每个匣子 8 个孔位里的圣物, presets: { 英雄: 第几套技能 }, skills: { 英雄: 装着的技能 } }
+// 现在身上这一套：{ boxes: 两个圣物匣, sockets: 每个匣子 8 个孔位里的圣物, presets: { 英雄: 第几套技能 }, skills: { 英雄: 装着的技能 }, gear: { 英雄: 每格的装备 } }
 function liteLoadoutRead() {
-    var T = LITE_LOADOUT, set = { boxes: [], sockets: [], presets: {}, skills: {} };
+    var T = LITE_LOADOUT, set = { boxes: [], sockets: [], presets: {}, skills: {}, gear: {} };
     for (var i = 0; i < T.boxes; i++) {
         var row = [];
         for (var p = 0; p < T.sockets; p++) row.push(liteLoadoutWorn(T.relicType, i * T.sockets + p));
@@ -3194,6 +3213,7 @@ function liteLoadoutRead() {
         if (!zx) return;
         set.presets[key] = liteLoadoutPreset(zx);
         set.skills[key] = liteLoadoutSkills(zx);
+        set.gear[key] = liteLoadoutGear(zx);
     });
     return set;
 }
@@ -3206,34 +3226,39 @@ function liteLoadoutSameHero(a, b, key) {
     if (a.presets[key] == null || b.presets[key] == null) return true;
     return a.presets[key] === b.presets[key] && (!a.skills[key] || !b.skills[key] || a.skills[key].join() === b.skills[key].join());
 }
+// 1.0.28 以前记的没有装备，不比
+function liteLoadoutSameGear(a, b, key) { return !a.gear[key] || !b.gear[key] || a.gear[key].join() === b.gear[key].join(); }
 function liteLoadoutSame(now, target) {
     return liteLoadoutRelicKey(now) === liteLoadoutRelicKey(target) &&
-        Object.keys(now.presets).every(function (key) { return liteLoadoutSameHero(now, target, key); });
+        Object.keys(now.presets).every(function (key) { return liteLoadoutSameHero(now, target, key) && liteLoadoutSameGear(now, target, key); });
 }
 // 从文件、设置里读回来的，形状不对就当没有
 function liteLoadoutParse(set) {
     var T = LITE_LOADOUT, uid = function (x) { return /^\d+$/.test(String(x)) ? String(x) : null; };
     if (!set || !Array.isArray(set.boxes) || !Array.isArray(set.sockets) || set.boxes.length !== T.boxes || set.sockets.length !== T.boxes) return null;
-    var out = { boxes: set.boxes.map(uid), sockets: set.sockets.map(function (row) { return Array.isArray(row) && row.length === T.sockets ? row.map(uid) : [null]; }), presets: {}, skills: {} };
+    var out = { boxes: set.boxes.map(uid), sockets: set.sockets.map(function (row) { return Array.isArray(row) && row.length === T.sockets ? row.map(uid) : [null]; }), presets: {}, skills: {}, gear: {} };
     if (out.boxes.concat(out.sockets[0], out.sockets[1]).some(function (x) { return x === null; })) return null;
     Object.keys(set.presets || {}).forEach(function (key) {
         var n = parseInt(set.presets[key], 10);
         if (Number(key) > 0 && n >= -1) out.presets[key] = n;
         var keys = (set.skills || {})[key];
         if (Array.isArray(keys) && keys.length && keys.length <= 8 && keys.every(Number.isInteger)) out.skills[key] = keys.slice();
+        var gear = (set.gear || {})[key];
+        if (Array.isArray(gear) && gear.length >= 10 && gear.length <= 16 && gear.every(function (x) { return uid(x) !== null; })) out.gear[key] = gear.map(uid);
     });
     if (set.home) out.home = set.home;
     return out;
 }
 
-// 两套里的东西不管穿没穿着，都不腐蚀、不上交易船
+// 两套里的东西不管穿没穿着，都当锁定的：不合成、不腐蚀、不上交易船、不拿去制作。没认出账号前，设置里记过的都算
 function liteLoadoutKeepRefresh() {
     var a = g_liteLoadout, keep = {};
-    [a.boss, a.saved, a.after].forEach(function (set) {
+    [a.boss, a.saved, a.after].concat(a.loaded ? [] : Object.keys(a.sets).map(function (k) { return liteLoadoutParse(a.sets[k]); })).forEach(function (set) {
         if (set) liteLoadoutUids(set).forEach(function (uid) { keep[uid] = true; });
     });
     a.keep = keep;
 }
+function liteLoadoutKept(uid) { return g_liteLoadout.keep[String(uid)] === true; }
 var liteLoadoutOrigCorrosion = corrosionCandidate;
 corrosionCandidate = function (row) {
     return row && g_liteLoadout.keep[String(row.uid)] === true ? false : liteLoadoutOrigCorrosion.apply(this, arguments);
@@ -3242,6 +3267,13 @@ var liteLoadoutOrigTrade = autoTradeShipBaseEligible;
 autoTradeShipBaseEligible = function (row) {
     return row && g_liteLoadout.keep[String(row.uid)] === true ? false : liteLoadoutOrigTrade.apply(this, arguments);
 };
+
+// 换下来的平时那套过会儿就穿回去，先不存仓：一件件存要十几秒，换回得等它存完
+function liteLoadoutStay(row) { return !!row && !!g_liteLoadout.saved && liteLoadoutKept(row.uid); }
+var liteLoadoutOrigDeposit = autoDepositCandidate;
+autoDepositCandidate = function (row) { return liteLoadoutStay(row) ? false : liteLoadoutOrigDeposit.apply(this, arguments); };
+var liteLoadoutOrigFullDeposit = currentFullBackpackDepositCandidate;
+currentFullBackpackDepositCandidate = function (row) { return liteLoadoutStay(row) ? false : liteLoadoutOrigFullDeposit.apply(this, arguments); };
 
 // 哪个号的：记的那套按账号分开放，换之前的那套也各存各的文件。账号还读不到就先不换
 function liteLoadoutLoad() {
@@ -3256,10 +3288,11 @@ function liteLoadoutLoad() {
     a.saved = liteLoadoutParse(left && left.saved);
     a.after = a.saved && liteLoadoutParse(left.after);
     a.on = !!a.after;
+    a.hold = !!a.saved && left.hold === true;
     a.seen = !!a.saved;
     a.loaded = true;
     liteLoadoutKeepRefresh();
-    if (a.saved) liteLoadoutLog('上次还穿着 Boss 套就断开了，不在 Boss 里就换回原来那套');
+    if (a.saved) liteLoadoutLog(a.hold ? '现在穿着 Boss 套，记下或点“换回平时的”后换回' : '上次还穿着 Boss 套就断开了，不在 Boss 里就换回原来那套');
     return true;
 }
 
@@ -3267,7 +3300,7 @@ function liteLoadoutLoad() {
 function liteLoadoutStore() {
     var a = g_liteLoadout;
     if (!a.file) throw new Error('没有存放原来那套的文件');
-    File.writeAllText(a.file, JSON.stringify(a.saved ? { saved: a.saved, after: a.after, at: Date.now() } : null) + '\n');
+    File.writeAllText(a.file, JSON.stringify(a.saved ? { saved: a.saved, after: a.after, hold: a.hold, at: Date.now() } : null) + '\n');
     liteLoadoutKeepRefresh();
 }
 function liteLoadoutForget() {
@@ -3275,6 +3308,7 @@ function liteLoadoutForget() {
     a.saved = null;
     a.after = null;
     a.on = false;
+    a.hold = false;
     a.retryAt = 0;
     liteLoadoutStore();
 }
@@ -3296,7 +3330,9 @@ function liteLoadoutSlots() {
     return out;
 }
 
-function liteLoadoutUids(set) { return set.boxes.concat(set.sockets[0], set.sockets[1]).filter(function (uid) { return uid !== '0'; }); }
+function liteLoadoutUids(set) {
+    return Object.keys(set.gear).reduce(function (all, key) { return all.concat(set.gear[key]); }, set.boxes.concat(set.sockets[0], set.sockets[1])).filter(function (uid) { return uid !== '0'; });
+}
 // Boss 套平时放在哪一格：{ 编号: [背包 1 / 仓库 2, 第几格] }，换回后照着放
 function liteLoadoutHomes(set) {
     var uids = liteLoadoutUids(set), home = {};
@@ -3323,21 +3359,20 @@ function liteLoadoutGoHome(home) {
 function liteLoadoutMove(fromType, fromIndex, toType, toIndex) {
     var b = liteLoadoutBridge(), out = Memory.alloc(16), source = { slotType: fromType, index: fromIndex, quantity: 1 };
     out.writeByteArray([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
-    b.check.fn(out, createNativeMoveRequest(source, toType, toIndex, 1), b.check.mi);
+    b.check.fn(out, g_liteLoadout.mover.manager, createNativeMoveRequest(source, toType, toIndex, 1), b.check.mi);
     if (out.readU8() === 0) return '游戏不让换' + (function (s) { return s && s !== 'Toast_Item_CannotMove' ? '（' + s + '）' : ''; })(il2cppString(out.add(8).readPointer()));
     var m = g_liteLoadout.mover;
     m.move.fn(m.manager, createNativeMoveRequest(source, toType, toIndex, 1), m.callback, m.move.mi);
     return '';
 }
 
-// 把身上的圣物匣和圣物换成 target。返回没换成的原因，全换好是空的
-function liteLoadoutApplyRelics(target) {
-    var T = LITE_LOADOUT, bad = [], slots = liteLoadoutSlots(), place = [], used = {}, sj = tbhName('sj');
+// 穿上、取下用的一双手：没换成的原因都记进 bad。worn(type, index) 是现在那格上的东西
+function liteLoadoutHands(worn) {
+    var bad = [], slots = liteLoadoutSlots(), sj = tbhName('sj');
     // 找回调要翻一遍所有类，一次换装只找一回
     g_liteLoadout.mover = { move: resolveAutoDepositBridge().moveRequest, manager: findStaticSingleton(classInfo('', sj).klass, sj), callback: resolveMoveResultCallback() };
-    if (isBadPtr(g_liteLoadout.mover.manager)) return ['物品移动还没准备好'];
+    if (isBadPtr(g_liteLoadout.mover.manager)) bad.push('物品移动还没准备好');
     function bagSlot(uid) { return slots.filter(function (s) { return s.uid === uid; })[0]; }
-    function worn(type, index) { return liteLoadoutWorn(type, index); }
     function takeOff(type, index, name) {
         var free = slots.filter(function (s) { return s.uid === '0' && s.open; })[0], uid = worn(type, index);
         var why = free ? liteLoadoutMove(type, index, free.type, free.index) : '背包和仓库都没有空格';
@@ -3354,6 +3389,13 @@ function liteLoadoutApplyRelics(target) {
         s.uid = old;
         return true;
     }
+    return { bad: bad, takeOff: takeOff, putOn: putOn, reread: function () { slots = liteLoadoutSlots(); } };
+}
+
+// 把身上的圣物匣和圣物换成 target。返回没换成的原因，全换好是空的
+function liteLoadoutApplyRelics(target) {
+    var T = LITE_LOADOUT, worn = liteLoadoutWorn, hands = liteLoadoutHands(worn), bad = hands.bad, takeOff = hands.takeOff, putOn = hands.putOn, place = [], used = {};
+    if (bad.length) return bad;
     // 已经穿着的匣子留在原位，别的补到剩下的位置
     target.boxes.forEach(function (uid, i) {
         var at = uid === '0' ? -1 : [0, 1].filter(function (k) { return worn(T.boxType, k) === uid; })[0];
@@ -3366,7 +3408,7 @@ function liteLoadoutApplyRelics(target) {
         place[i] = -1;
         if (uid === '0') { if (cur !== '0') takeOff(T.boxType, at, name); }
         else if (putOn(uid, T.boxType, at, name)) place[i] = at;
-        slots = liteLoadoutSlots();   // 换下来的匣子会把里面的圣物倒进空格
+        hands.reread();   // 换下来的匣子会把里面的圣物倒进空格
     });
     if (bad.length) return bad;
     // 要用的圣物还装在别的孔里，先取下来
@@ -3382,6 +3424,38 @@ function liteLoadoutApplyRelics(target) {
             putOn(want[k], T.relicType, Number(k), '第 ' + (Math.floor(k / T.sockets) + 1) + ' 个匣子的圣物');
     });
     return bad;
+}
+
+// 把英雄身上的装备和饰品换成 target，只动不一样的那几件。skip(英雄) 为真的不碰。返回没换成的原因，全换好是空的
+function liteLoadoutApplyGear(target, skip) {
+    var T = LITE_LOADOUT, jobs = [], needed = {};
+    Object.keys(target.gear).forEach(function (key) {
+        var zx = skip && skip(key) ? null : liteLoadoutHero(Number(key));
+        if (!zx) return;
+        var now = liteLoadoutGear(zx);
+        target.gear[key].forEach(function (uid, i) {
+            if (now[i] === undefined || now[i] === uid) return;
+            jobs.push({ zx: zx, index: i, uid: uid, old: now[i], name: liteLoadoutHeroName(zx) + '的' + (T.gearNames[i] || '装备') });
+            if (uid !== '0') needed[uid] = true;
+        });
+    });
+    if (!jobs.length) return [];
+    var home = liteLoadoutPicked(), on = null;
+    var hands = liteLoadoutHands(function (type, index) { return liteLoadoutGear(on)[index]; });
+    if (hands.bad.length) return hands.bad;
+    function pick(zx) {
+        if (on && on.equals(zx)) return;
+        liteLoadoutPick(zx);
+        on = liteLoadoutPicked();
+        if (!on || !on.equals(zx)) throw new Error('选不中要换装备的英雄');   // 选错了会穿到别人身上
+    }
+    try {
+        // 要空着的、要给别的格子用的，先取下来；别的直接对换，不占空格
+        jobs.forEach(function (j) { if (j.old !== '0' && (j.uid === '0' || needed[j.old])) { pick(j.zx); hands.takeOff(T.gearType, j.index, j.name); } });
+        hands.reread();
+        jobs.forEach(function (j) { if (j.uid !== '0' && !hands.bad.length) { pick(j.zx); hands.putOn(j.uid, T.gearType, j.index, j.name); } });
+    } finally { if (home && on && !on.equals(home)) liteLoadoutPick(home); }
+    return hands.bad;
 }
 
 // 把英雄身上的技能换成 keys（按栏位的顺序）。走技能面板装上、取下的同一对方法，没学的游戏自己会拒绝。返回还差几个
@@ -3456,13 +3530,18 @@ function liteLoadoutWear() {
             try { liteLoadoutStore(); }
             catch (e) { a.saved = null; throw new Error('原来那套存不下来，先不换（' + chineseError(e) + '）'); }
         }
-        var bad = liteLoadoutApplyRelics(a.boss);
+        // 记 Boss 套时在队里、现在不在的英雄不碰：没存他原来的，换了就回不去
+        var away = function (key) { return a.saved.presets[key] == null; }, both = function (target) {
+            var bad = liteLoadoutApplyRelics(target);
+            return bad.length ? bad : liteLoadoutApplyGear(target, away);
+        };
+        var bad = both(a.boss);
         if (bad.length) {
-            var back = liteLoadoutApplyRelics(a.saved);
+            var back = both(a.saved);
             if (back.length) { a.after = null; liteLoadoutStore(); } else { liteLoadoutGoHome(a.saved.home); liteLoadoutForget(); }
             return liteLoadoutLog('Boss 套没换上：' + bad[0] + (back.length ? '；原来那套也没全换回去（' + back[0] + '），打完再试' : '；已经换回原样，这次用原来的打'));
         }
-        var said = liteLoadoutApplySkills(a.boss);
+        var said = liteLoadoutApplySkills(a.boss, away);
         a.on = true;
         a.after = liteLoadoutRead();
         liteLoadoutStore();
@@ -3482,6 +3561,13 @@ function liteLoadoutRestore() {
         if (!after || liteLoadoutRelicKey(now) === liteLoadoutRelicKey(after)) bad = liteLoadoutApplyRelics(a.saved);
         else said.push('圣物你自己换过，没动');
     }
+    var gearMine = false;
+    if (!bad.length) bad = liteLoadoutApplyGear(a.saved, function (key) {
+        var changed = !!after && !liteLoadoutSameGear(now, after, key) && !liteLoadoutSameGear(now, a.saved, key);
+        gearMine = gearMine || changed;
+        return changed;
+    });
+    if (gearMine) said.push('有英雄的装备你自己换过，没动');
     if (!bad.length && !said.length) left = liteLoadoutGoHome(a.saved.home);
     if (left) said.push('有 ' + left + ' 件没放回原来那格，在背包或仓库的空格里');
     var mine = false;
@@ -3507,11 +3593,35 @@ function liteLoadoutCapture() {
     var a = g_liteLoadout;
     if (!liteLoadoutLoad()) return liteLoadoutLog('还读不到是哪个 Steam 账号，等一下再记');
     var set = liteLoadoutRead();
-    if (set.boxes.every(function (uid) { return uid === '0'; })) return liteLoadoutLog('身上没有圣物匣，没记');
+    if (!liteLoadoutUids(set).length) return liteLoadoutLog('身上没有圣物匣，也没有装备，没记');
     a.boss = a.sets[a.account] = set;
+    var back = a.hold;
+    if (back) liteLoadoutRelease();
     if (a.saved) { a.after = set; liteLoadoutStore(); }
     liteLoadoutKeepRefresh();
-    send({ type: 'lite_loadout_boss', account: a.account, boss: set });
+    send({ type: 'lite_loadout_boss', account: a.account, boss: set, back: back });
+}
+
+// 点按钮先穿上 Boss 套，改好了再记，省得一件件找。这期间不自己换回；记下，或点“换回平时的”，过几秒就换回
+function liteLoadoutHold() {
+    var a = g_liteLoadout;
+    if (!liteLoadoutLoad()) return liteLoadoutLog('还读不到是哪个 Steam 账号，等一下再点');
+    if (!a.boss) return liteLoadoutLog('还没记过 Boss 套，先自己穿好，再点“把现在穿的记成 Boss 套”');
+    if (!a.saved) {
+        a.tries = 0;
+        a.triedAt = 0;
+        liteLoadoutWear();
+        if (!a.on) { if (liteLoadoutSame(liteLoadoutRead(), a.boss)) liteLoadoutLog('现在穿的就是 Boss 套'); return; }
+    }
+    a.hold = true;
+    liteLoadoutStore();
+}
+function liteLoadoutRelease() {
+    var a = g_liteLoadout;
+    a.hold = false;
+    a.seen = true;   // 不用等进场那 1 分钟
+    a.outAt = 0;
+    if (a.saved) liteLoadoutStore(); else liteLoadoutLog('现在穿的就是平时的，不用换回');
 }
 
 // 游戏主线程执行；错误自己处理，不落进原版通用错误分支
@@ -3519,10 +3629,10 @@ function liteProcessLoadout(item) {
     var a = g_liteLoadout;
     a.queued = false;
     if (item.step === 'wear') return liteLoadoutWear();
-    try { if (item.step === 'capture') liteLoadoutCapture(); else liteLoadoutRestore(); }
+    try { ({ capture: liteLoadoutCapture, hold: liteLoadoutHold, release: liteLoadoutRelease, restore: liteLoadoutRestore })[item.step](); }
     catch (e) {
         a.retryAt = Date.now() + LITE_LOADOUT.retryMs;
-        liteLoadoutLog((item.step === 'capture' ? '记 Boss 套出错：' : '换回原来那套出错：') + chineseError(e) + (a.saved ? '，过 1 分钟再试' : ''));
+        liteLoadoutLog(({ capture: '记 Boss 套出错：', hold: '穿 Boss 套出错：' }[item.step] || '换回原来那套出错：') + chineseError(e) + (a.saved ? '，过 1 分钟再试' : ''));
     }
 }
 function liteLoadoutQueue(step) {
@@ -3557,9 +3667,17 @@ function liteLoadoutWatch() {
             var stage = null;
             try { stage = readAutoBossStageInfo(args[0]); } catch (e) {}
             if (liteLoadoutIsBoss(stage)) liteLoadoutWear();
+            else if (stage && a.on && a.saved && !a.hold && !liteLoadoutFighting() && !liteLoadoutBusy()) liteProcessLoadout({ step: 'restore' });   // 打完点去别的关，当场换回
         } }),
         Interceptor.attach(challenge, { onEnter: function () { liteLoadoutWear(); } })
     ];
+}
+
+// 手头有正要挪东西的活就等一下。腐蚀交上去、等游戏结算的那一两分钟不算：东西已经在魔方里，存仓这时候也照样挪
+function liteLoadoutBusy() {
+    var pending = g_corrosionPending;
+    g_corrosionPending = null;
+    try { return mapSwitchMutationBusy(); } finally { g_corrosionPending = pending; }
 }
 
 // 脚本线程：只看在不在 Boss 里、到没到时间，排任务
@@ -3579,23 +3697,27 @@ function liteLoadoutPass() {
         return;
     }
     if (now - a.triedAt > T.graceMs) a.tries = 0;
+    if (a.hold) { a.outAt = 0; return; }
     if (!a.saved || (!a.seen && now - a.wornAt < T.graceMs) || liteLoadoutFighting() || !liteAltarStage()) { a.outAt = 0; return; }
     if (!a.outAt) a.outAt = now;
-    if (now - a.outAt >= T.outMs && now >= a.retryAt && !mapSwitchMutationBusy()) liteLoadoutQueue('restore');
+    if (now - a.outAt >= T.outMs && now >= a.retryAt && !liteLoadoutBusy()) liteLoadoutQueue('restore');
 }
 
-rpc.exports.liteloadoutcapture = function () {
+rpc.exports.liteloadout = function (step) {
     if (!tbhNewBuild()) return '这版游戏还没适配换装';
     if (!g_running) return '还没开始，先点“开始”';
     if (g_liteLoadout.queued) return '正在换装，等一下再点';
-    return liteLoadoutQueue('capture') ? '' : '游戏还没准备好，等一下再点';
+    if (step === 'hold' && !g_liteLoadout.enabled) return '先勾选“进 Boss 前换上 Boss 套，打完换回”，点“保存并应用设置”';
+    return liteLoadoutQueue(step) ? '' : '游戏还没准备好，等一下再点';
 };
 
 var liteLoadoutOrigCyclePass = runAutomationCyclePass;
 runAutomationCyclePass = function () {
-    var next = liteLoadoutOrigCyclePass.apply(this, arguments), a = g_liteLoadout;
+    var a = g_liteLoadout;
+    if (tbhNewBuild() && g_running) try { liteLoadoutLoad(); } catch (e) {}   // 先认出两套里有什么，合成、腐蚀才不会碰
+    var next = liteLoadoutOrigCyclePass.apply(this, arguments);
     try { liteLoadoutPass(); } catch (e) { a.retryAt = Date.now() + LITE_LOADOUT.retryMs; liteLoadoutLog('看换装时出错：' + chineseError(e)); }
-    return a.saved || a.queued ? Math.min(next, 2000) : next;
+    return a.saved || a.queued ? Math.min(next, a.outAt ? 1000 : 2000) : next;
 };
 
 var liteLoadoutStartLoop = startLoop;
@@ -4059,9 +4181,9 @@ def patch(src):
     rep("            counts.fields[fieldName].uidField = uidField;\n",
         "            counts.fields[fieldName].uidField = uidField;\n"
         "            var lockField = firstFieldOffset(info.fields, ['IsBlocked', 'isBlocked']);\n")
-    rep("                locked: blocked,\n", "                locked: blocked || liteSlotLocked(placed),\n")
+    rep("                locked: blocked,\n", "                locked: blocked || liteSlotLocked(placed) || liteLoadoutKept(uid),\n")
     rep("        locked: false,\n        lockStateKnown: false,\n",
-        "        locked: liteSlotLocked(g_lastPlacedSourcesByUid[uid]),\n        lockStateKnown: false,\n")
+        "        locked: liteSlotLocked(g_lastPlacedSourcesByUid[uid]) || liteLoadoutKept(uid),\n        lockStateKnown: false,\n")
     # 腐蚀原版根本不看锁
     rep("    if (!row || !row.runtimeInfo || !row.placed || row.equipped ||\n            row.serverPending ||",
         "    if (!row || !row.runtimeInfo || !row.placed || row.equipped || row.locked ||\n            row.serverPending ||")

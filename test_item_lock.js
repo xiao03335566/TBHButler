@@ -28,7 +28,7 @@ test('没有锁这个字段的旧版：照原来的，不报错', () => {
 });
 
 test('扫描出来的物品带上锁；没在格子里的不算锁', () => {
-    assert.ok(src.includes('locked: blocked || liteSlotLocked(placed),'));
+    assert.ok(src.includes('locked: blocked || liteSlotLocked(placed) || liteLoadoutKept(uid),'));
     const c = vm.createContext({}); vm.runInContext(fn('liteSlotLocked'), c);
     assert.equal(c.liteSlotLocked(undefined), false); assert.equal(c.liteSlotLocked([{ locked: false }, { locked: true }]), true);
 });

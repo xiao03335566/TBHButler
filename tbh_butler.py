@@ -20,7 +20,7 @@ import steam_cloud
 import tray
 
 APP_NAME = 'TBH小管家'
-VERSION = '1.0.28'
+VERSION = '1.0.30'
 CREDIT = '基于 buguniaoOVO/TBHHelper（TBH助手，by 阿丸AWan）二次开发'
 GAME_EXE = 'taskbarhero.exe'
 STEAM_APP_ID = '3678970'  # TaskbarHero 的 Steam 编号
@@ -261,7 +261,10 @@ def loadout_text(loadouts):
         boxes = sum(uid != '0' for uid in one['boxes'])
         relics = sum(uid != '0' for row in one['sockets'] for uid in row)
         skills = len(one.get('skills') or {})
-        parts.append('圣物匣 %d 个、圣物 %d 件、%s' % (boxes, relics, '%d 个英雄的技能' % skills if skills else '没记技能（重新点一次按钮）'))
+        gear = sum(uid != '0' for row in (one.get('gear') or {}).values() for uid in row)
+        text = '圣物匣 %d 个、圣物 %d 件、' % (boxes, relics)
+        text += '%d 个英雄的技能、' % skills if skills else '没记技能、'
+        parts.append(text + ('装备和饰品 %d 件' % gear if gear else '没记装备（要换就重新记一次）'))
     return '已记下：' + '；'.join(parts) if parts else '还没记，现在不会换'
 
 
@@ -926,7 +929,7 @@ class Instance:
             return
         if kind == 'lite_loadout_boss':
             if self.loadouts:
-                self.loadouts.put((self.pid, payload['account'], payload['boss']))
+                self.loadouts.put((self.pid, payload['account'], payload['boss'], payload['back']))
             return
         if kind == 'lite_craft_done':
             items = getattr(self.history, 'items', {}) or {}
@@ -1069,14 +1072,14 @@ class Controller(threading.Thread):
             self.item_view = view
         elif kind == 'loadout':
             if not self.instances:
-                self.log('[Boss换装] 没连上游戏，没记。先点“开始”。')
+                self.log('[Boss换装] 没连上游戏。先点“开始”。')
             for pid, inst in self.instances.items():
                 try:
-                    said = inst.api.liteloadoutcapture()
+                    said = inst.api.liteloadout(arg)
                 except Exception as e:
                     said = '出错：%s' % e
                 if said:
-                    self.log('[%d] [Boss换装] 没记：%s' % (pid, said))
+                    self.log('[%d] [Boss换装] 没做：%s' % (pid, said))
         elif kind == 'refresh_prices':
             self.market.request(force=True)
         elif kind == 'quit':
@@ -1738,12 +1741,15 @@ class App(tk.Tk):
         s = ttk.LabelFrame(root, text='打 Boss 换装（3-10 和公会 Boss，自动打、自己点进去都换）')
         s.pack(fill='x', **pad)
         self.check(s, 'bossSwap', '进 Boss 前换上 Boss 套，打完换回').grid(row=0, column=0, sticky='w', **pad)
-        ttk.Button(s, text='把现在穿的记成 Boss 套', command=self.on_loadout).grid(row=0, column=1, sticky='w', **pad)
+        ttk.Button(s, text='把现在穿的记成 Boss 套', command=lambda: self.on_loadout('capture')).grid(row=0, column=1, sticky='w', **pad)
+        ttk.Button(s, text='穿上 Boss 套来改', command=lambda: self.on_loadout('hold')).grid(row=0, column=2, sticky='w', **pad)
+        ttk.Button(s, text='换回平时的', command=lambda: self.on_loadout('release')).grid(row=0, column=3, sticky='w', **pad)
         self.loadout_note = ttk.Label(s, text=loadout_text(self.cfg['bossLoadouts']))
-        self.loadout_note.grid(row=0, column=2, sticky='w', **pad)
+        self.loadout_note.grid(row=1, column=0, columnspan=4, sticky='w', **pad)
         ttk.Label(s, foreground='#666', wraplength=800, text=(
-            '在游戏里换好打 Boss 的圣物匣、圣物和技能，点按钮记下，再换回平时的。记的是当时装着的技能，不用另配预设。'
-            '背包和仓库要留 8 个以上空格。打完放回原来那格，锁定的也能换，锁还在。记下的圣物不腐蚀、不上交易船。')).grid(row=1, column=0, columnspan=3, sticky='w', **pad)
+            '第一次：在游戏里给上阵的英雄换好打 Boss 的圣物、装备、饰品和技能，点按钮记下，再换回平时的。'
+            '以后想改：点“穿上 Boss 套来改”，在游戏里换好要改的，再点记下，过几秒自动换回平时的。'
+            '背包和仓库要留 8 个以上空格。打完放回原来那格，锁定的也能换，锁还在。记下的东西不合成、不腐蚀、不上交易船。')).grid(row=2, column=0, columnspan=5, sticky='w', **pad)
         f = ttk.LabelFrame(root, text='自动制作丰饶灵魂石（进资源圣所用）')
         f.pack(fill='x', **pad)
         self.check(f, 'craftAbundance', '材料够就做，难度').grid(row=0, column=0, sticky='w', **pad)
@@ -1765,14 +1771,14 @@ class App(tk.Tk):
                                          (230, 70, 70, 110, 90, 110, 90), 12)
         self.stone_flow_tree.pack(fill='both', expand=True, **pad)
 
-    def on_loadout(self):
-        self.ctl.cmds.put(('loadout', None))
+    def on_loadout(self, step):
+        self.ctl.cmds.put(('loadout', step))
 
-    def save_loadout(self, pid, account, boss):
+    def save_loadout(self, pid, account, boss, back):
         self.cfg['bossLoadouts'][account] = boss   # 后台线程用的是同一份，重启游戏后也认
         save_config(self.cfg)
         self.loadout_note.configure(text=loadout_text(self.cfg['bossLoadouts']))
-        self.logger('[%d] [Boss换装] 记好了：%s。现在可以换回平时的了。' % (pid, loadout_text({account: boss})[4:]))
+        self.logger('[%d] [Boss换装] 记好了：%s。%s' % (pid, loadout_text({account: boss})[4:], '过几秒自动换回平时的。' if back else '现在可以换回平时的了。'))
 
     def refresh_stones(self):
         self.ctl.cmds.put(('itemcounts', None))
