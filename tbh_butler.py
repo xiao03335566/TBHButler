@@ -20,7 +20,7 @@ import steam_cloud
 import tray
 
 APP_NAME = 'TBH小管家'
-VERSION = '1.0.31'
+VERSION = '1.0.32'
 CREDIT = '基于 buguniaoOVO/TBHHelper（TBH助手，by 阿丸AWan）二次开发'
 GAME_EXE = 'taskbarhero.exe'
 STEAM_APP_ID = '3678970'  # TaskbarHero 的 Steam 编号

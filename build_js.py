@@ -3999,6 +3999,53 @@ if (tbhCompatStartLoop) startLoop = function (configJson) {
     }
     return tbhCompatStartLoop.call(this, JSON.stringify(cfg));
 };
+
+// ==== TBH Butler: 魔方腐蚀页选的类别不挡自动腐蚀 ====
+// 游戏的腐蚀页有个类别下拉（全部、装备、首饰、材料……），记在 Cube 的静态字段里，关了窗口也还在。
+// 选了“材料”，往魔方放装备就返回 29（NotMatchAutoFillCategory），一件都放不进（2026-12-28 晚上就这样停着）。
+// 自动腐蚀按小管家自己的规则挑，所以放东西、提交的那一下当成“全部”，做完马上还原，玩家选的不变。
+var LITE_CORROSION_CATEGORY = { name: 'bwjz', offset: 8 };
+var g_liteCorrosionCategory = { ptr: null, failed: false, said: {} };
+
+function liteCorrosionCategoryPtr() {
+    var s = g_liteCorrosionCategory;
+    if (s.ptr || s.failed || !tbhNewBuild()) return s.ptr;
+    try {
+        var klass = findClassByEnumeratedName('', 'Cube'), info = runtimeClassFields(klass);
+        var field = info.fieldInfos[LITE_CORROSION_CATEGORY.name];
+        if (!field || info.fields[LITE_CORROSION_CATEGORY.name] !== LITE_CORROSION_CATEGORY.offset ||
+                !/EAutoFillCategory$/.test(cstr(il2cpp.typeGetName(il2cpp.fieldGetType(field))))) throw new Error('字段对不上');
+        var data = il2cpp.classGetStaticFieldData(klass);
+        if (isBadPtr(data)) return null;   // 魔方还没初始化，下次再看
+        s.ptr = data.add(LITE_CORROSION_CATEGORY.offset);
+    } catch (e) {
+        s.failed = true;
+        corrosionLog('读不到魔方腐蚀页选的类别（' + chineseError(e) + '），请在游戏的腐蚀页选“全部”。');
+    }
+    return s.ptr;
+}
+
+var liteCategoryOrigCorrosionBatch = processCorrosionBatch;
+processCorrosionBatch = function () {
+    var at = liteCorrosionCategoryPtr(), chosen = at ? at.readS32() : 0;
+    if (!chosen) return liteCategoryOrigCorrosionBatch.apply(this, arguments);
+    at.writeS32(0);
+    try { return liteCategoryOrigCorrosionBatch.apply(this, arguments); }
+    finally { at.writeS32(chosen); }
+};
+
+// 放不进魔方以前一声不吭，看着就像没在干活。同一种原因 30 分钟说一次
+var LITE_CUBE_REFUSAL = { 14: '物品无效', 15: '腐蚀配方没选上', 17: '物品锁着', 19: '物品还在等服务器', 24: '魔方正忙',
+    25: '魔方等级不够', 27: '圣物匣里还装着圣物', 29: '腐蚀页选的类别不对' };
+function liteCorrosionRefused(row, result) {
+    var why = typeof result === 'number' ? (LITE_CUBE_REFUSAL[result] || '游戏不收') + '，代码 ' + result : String(result);
+    rejectCorrosionUid(row.uid, why);
+    g_corrosionLastResult = '放不进魔方：' + (row.grade || '') + (row.category || '物品') + ' ' + row.itemKey + '（' + why + '）';
+    var key = typeof result === 'number' ? result : 'place', said = g_liteCorrosionCategory.said;
+    if (said[key] > Date.now()) return;
+    said[key] = Date.now() + 30 * 60000;
+    corrosionLog(g_corrosionLastResult + '，先跳过。同样的原因 30 分钟内不再写。');
+}
 """
 
 
@@ -4266,6 +4313,11 @@ def patch(src):
     rep("(g_sameLevelSynthesis && Number(selected.level || 0) !== Number(batch.level || 0))", "(g_sameLevelSynthesis && !liteSameLevel(selected.level, batch))")
     # 合成等确认超时，原版把队列里别的任务也一起丢掉，它们的“已排队”标记就放不下来；只丢合成自己的
     rep("            return item.action === 'boxOpen' || item.action === 'bossStageEnter';", "            return item.action !== 'synthesisBatch' && item.action !== 'synthesisCleanup';")
+    # 放不进魔方要说出来
+    rep("if (!verified.ok) { rejectCorrosionUid(row.uid, verified.reason); return; }",
+        "if (!verified.ok) { liteCorrosionRefused(row, verified.reason); return; }")
+    rep("if (result !== 0) { rejectCorrosionUid(row.uid, '腐蚀槽位添加结果 ' + result); return; }",
+        "if (result !== 0) { liteCorrosionRefused(row, result); return; }")
     # 腐蚀有了回包、收尾却一直出错时，原版没有超时，会一直占着；3 分钟后也放开
     rep("    if (!g_corrosionPending || g_corrosionPending.response) return;\n    var pendingAge",
         "    if (!g_corrosionPending || (g_corrosionPending.response && Date.now() - g_corrosionPending.at < 180000)) return;\n    var pendingAge")
