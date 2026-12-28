@@ -384,14 +384,48 @@ function liteReadStashPages() {
 }
 
 var liteOrigOrderedStashTarget = orderedStashTarget;
-orderedStashTarget = function (bridge) {
+orderedStashTarget = function (bridge, row, source) {
     if (!bridge.current) return liteOrigOrderedStashTarget.apply(this, arguments);
     scanInventory();
     var limit = liteReadStashPages() * STASH_PAGE_SIZE;
     var index = Number((g_lastSourceCounts || {}).firstEmptyStashIndex);
+    var hasEmpty = Number.isInteger(index) && index >= 0 && index < limit;
+    var stack = liteStashStackTarget(row, source, limit, hasEmpty);
+    if (stack) return stack;
     // 满了只返回空，不设 g_depositRetryAt：那段时间会被当成“忙”，合成、腐蚀跟着停，就永远腾不出空位
-    return Number.isInteger(index) && index >= 0 && index < limit ? stashTargetFromFlatIndex(index) : null;
+    return hasEmpty ? stashTargetFromFlatIndex(index) : null;
 };
+
+// 同一种材料先叠到仓库里没满的那堆上。游戏的移动接口碰到目标格是同一个编号就自己合并，
+// 普通仓库每格最多 5 个（StashCache.nio 写死的）；编号不同它会对调，所以只认同编号。
+var LITE_STASH_STACK = 5;
+var g_liteNoStack = {};   // 叠不上去的材料：物品键 -> 到什么时候为止不再试
+function liteStashStackTarget(row, source, limit, hasEmpty) {
+    if (!row || !source || !liteIsMaterialKey(row) || g_liteNoStack[String(row.itemKey)] > Date.now()) return null;
+    var now = (g_lastPlacedRows || []).filter(function (r) { return String(r.uid) === String(row.uid); })[0];
+    var places = now && now.sources || [];
+    var from = places.filter(function (p) { return p.source === '背包' && p.index === source.index; })[0];
+    if (!from) return null;
+    // 合并后两边的锁会并到一起，所以锁的状态不一样就不叠
+    var stacks = places.filter(function (p) {
+        return p.source === '仓库' && p.index >= 0 && p.index < limit && p.quantity < LITE_STASH_STACK && !p.locked === !from.locked;
+    });
+    var room = stacks.reduce(function (sum, p) { return sum + LITE_STASH_STACK - p.quantity; }, 0);
+    // 叠不完、剩下的还得占一格，那就整堆放空格，少动一次
+    if (!room || (hasEmpty && room < from.quantity)) return null;
+    stacks.sort(function (a, b) { return b.quantity - a.quantity || a.index - b.index; });
+    var fit = stacks.filter(function (p) { return p.quantity + from.quantity <= LITE_STASH_STACK; })[0] || stacks[stacks.length - 1];
+    var target = stashTargetFromFlatIndex(fit.index);
+    target.room = LITE_STASH_STACK - fit.quantity;
+    return target;
+}
+function liteStackRefused(pending) {
+    g_liteNoStack[String(pending.row.itemKey)] = Date.now() + 30 * 60000;
+    g_depositPending = null;
+    g_depositQueued = false;
+    g_lastDepositResult = '没能叠到仓库里原有的那堆上，改放空格';
+    depositLog('自动存仓：' + autoDepositItemLabel(pending.row) + '没能叠到原有的那堆上，30 分钟内放空格。');
+}
 
 function liteStashFullText() { return '已解锁的 ' + g_liteStashPages.count + ' 个仓库都满了'; }
 
@@ -784,7 +818,8 @@ rpc.exports.litecurrentstage = function () {
 // 用游戏自己“仓库 < 背包”按钮在材料箱页里调用的同一个函数 sj.itw(INVENTORY=1, MATERIALSTASH=6)：
 // 游戏会把背包里能进材料箱的材料全部放进去，其他东西不动。
 // 只在“存放全部物品”模式下用（这个函数没法只挑一部分材料）；合成正占着材料时先等。
-// 材料箱不收的材料（按物品键记住）和失败后的 30 分钟内，照旧逐件存普通仓库。
+// 放之前逐种问游戏收不收：没有格子的一直存普通仓库，暂时放不下的 30 分钟后再试。
+var LITE_FOREVER = 8e15;   // 一直不到期。别写 Infinity：Frida 自带的 JS 引擎里 Infinity > 1 是假的
 var g_liteMaterialFirst = true;
 var g_liteSweep = { queued: false, await: null, backoffUntil: 0, ineligible: {}, moved: 0, last: '' };
 
@@ -799,7 +834,7 @@ function liteIsMaterialKey(row) {
 }
 function liteSweepMaterial(row) {
     return !!row && (String(row.category || '') === '材料' || liteIsMaterialKey(row)) &&
-        !g_liteSweep.ineligible[String(row.itemKey)] && backpackSourceForDeposit(row) != null;
+        !(g_liteSweep.ineligible[String(row.itemKey)] > Date.now()) && backpackSourceForDeposit(row) != null;
 }
 function liteSweepRow(row) {
     return liteSweepMaterial(row) && !liteHoldRow(row);
@@ -834,39 +869,62 @@ function liteMaterialStashUnlocked() {
     return !!new NativeFunction(methodPtr(mi), 'uint8', ['pointer'])(mi);
 }
 
+// 问游戏某种材料能不能进材料箱，只查不放（xy.mby -> EAddMaterialStashResult，0 是能放）。
+// 只在游戏主线程调用；这版游戏没有核对过的接口就返回 -1（不知道）。旁边的 mbz 签名一样但会真的放进去，所以按地址核对
+var LITE_BOX_ASK = { rva: 0x979140, className: 'xy', methodName: 'mby', argCount: 4 };
+var LITE_BOX_REFUSAL = { 1: '没有材料箱 DLC', 2: '游戏的材料箱里没有它的格子', 3: '箱里那格的编号对不上', 5: '箱里放满了' };
+function liteBoxAnswer(it) {
+    if (!tbhNewBuild()) return -1;
+    try {
+        if (!g_liteSweep.ask) {
+            var method = resolveCubeBridgeMethod(LITE_BOX_ASK);
+            verifyManagedMethodShape('xy.mby', method, 'EAddMaterialStashResult', ['System.Int32', 'System.UInt64', 'System.Int32', 'System.Int32']);
+            method.fn = new NativeFunction(method.ptr, 'int', ['int', 'uint64', 'int', 'pointer', 'pointer']);
+            g_liteSweep.ask = method;
+        }
+        var out = Memory.alloc(8);
+        out.writeS32(0);
+        return g_liteSweep.ask.fn(Number(it.itemKey), uint64(String(it.uid)), it.bag, out, g_liteSweep.ask.mi) | 0;
+    } catch (e) {
+        if (!g_liteSweep.askFailed) liteSweepLog('材料箱：问不到收不收（' + chineseError(e) + '），改成放了再看。');
+        g_liteSweep.askFailed = true;
+        return -1;
+    }
+}
+
+// 进没进箱看数量，不看背包里还有没有：同种材料编号相同，刚好又掉一个会被当成没放进去
+function liteSweepArrived(it) {
+    var at = currentPlacementSources(it.uid);
+    return placementQuantity(at, '背包') < it.bag || placementQuantity(at, MATERIAL_STASH_SOURCE) > it.box;
+}
+function liteSweepSettle() {
+    var pending = g_liteSweep.await, now = Date.now();
+    pending.items.forEach(function (it) { it.arrived = it.arrived || liteSweepArrived(it); });
+    var left = pending.items.filter(function (it) { return !it.arrived; });
+    if (left.length && now < pending.deadlineAt) return '等待材料箱确认';
+    g_liteSweep.await = null;
+    var moved = pending.items.length - left.length;
+    if (moved > 0) {
+        g_liteSweep.moved += moved;
+        g_depositCount += moved;
+        g_lastDepositAt = now;
+        g_lastDepositResult = '已把 ' + moved + ' 格材料放进材料箱';
+        liteSweepLog('材料箱：放入 ' + moved + ' 格材料。');
+    }
+    if (left.length) {
+        left.forEach(function (it) { g_liteSweep.ineligible[String(it.itemKey)] = now + 30 * 60000; });
+        liteSweepLog('材料箱：' + left.map(function (it) { return it.itemKey; }).join('、') + ' 没放进去，30 分钟内存普通仓库。');
+    }
+    return '';
+}
+
 function liteMaterialSweepPass(scannedRows) {
     if (!g_autoDepositUnsynthable || !liteSweepActive()) return '';
     var now = Date.now();
     if (g_liteSweep.queued) return '材料箱存放任务正在执行';
     if (!scannedRows) scanInventory();
     var mats = (g_lastPlacedRows || []).filter(liteSweepRow);
-    var pending = g_liteSweep.await;
-    if (pending) {
-        var left = mats.filter(function (row) { return pending.uids[String(row.uid)]; });
-        if (left.length && now < pending.deadlineAt) return '等待材料箱确认';
-        g_liteSweep.await = null;
-        var moved = pending.count - left.length;
-        if (moved > 0) {
-            g_liteSweep.moved += moved;
-            g_depositCount += moved;
-            g_lastDepositAt = now;
-            g_lastDepositResult = '已把 ' + moved + ' 格材料放进材料箱';
-            liteSweepLog('材料箱：放入 ' + moved + ' 格材料。');
-            if (left.length) {
-                var names = {};
-                left.forEach(function (row) { g_liteSweep.ineligible[String(row.itemKey)] = true; names[row.itemKey] = 1; });
-                liteSweepLog('材料箱：有 ' + Object.keys(names).length + ' 种材料它不收，这些照旧存普通仓库。');
-            }
-        } else if (left.length && left.every(function (row) { return String(row.category || '') !== '材料'; })) {
-            // 这一锅只有不能合成的材料（灵魂石之类）且一件都没进：只记住这几种，不连累普通材料
-            left.forEach(function (row) { g_liteSweep.ineligible[String(row.itemKey)] = true; });
-            liteSweepLog('材料箱：不收 ' + left.map(function (row) { return row.itemKey; }).join('、') + '，这些照旧存普通仓库。');
-        } else {
-            g_liteSweep.backoffUntil = now + 30 * 60000;
-            liteSweepLog('材料箱：游戏没收下任何材料，30 分钟内材料照旧存普通仓库。');
-        }
-        return '';
-    }
+    if (g_liteSweep.await) return liteSweepSettle();
     if (!mats.length) return '';
     // 背包里有要留给交易船的材料：这一锅会把它们也带进材料箱，等普通存仓先把它们放进普通仓库
     if ((g_lastPlacedRows || []).some(function (row) { return liteSweepMaterial(row) && liteHoldRow(row); })) return '';
@@ -880,11 +938,10 @@ function liteMaterialSweepPass(scannedRows) {
         mats.some(function (row) { return liteSynthesisHeldUid(row.uid); });
     if (blocked) return '';
     if (!ensureUpdateHook()) return '';
-    var uids = {};
-    mats.forEach(function (row) { uids[String(row.uid)] = true; });
     g_depositBatchActive = true;
     g_liteSweep.queued = true;
-    g_queue.push({ action: 'liteMaterialSweep', uids: uids, count: mats.length, at: now });
+    g_queue.push({ action: 'liteMaterialSweep', at: now,
+        items: mats.map(function (row) { return { uid: String(row.uid), itemKey: Number(row.itemKey) }; }) });
     g_lastDepositResult = '准备把 ' + mats.length + ' 格材料放进材料箱';
     return g_lastDepositResult;
 }
@@ -895,14 +952,28 @@ function liteProcessMaterialSweep(item) {
     try {
         if (!g_running || !liteSweepActive()) return;
         if (!liteMaterialStashUnlocked()) throw new Error('游戏显示材料箱不可用');
+        var refused = [], items = item.items.filter(function (it) {
+            var at = currentPlacementSources(it.uid);
+            it.bag = placementQuantity(at, '背包');
+            it.box = placementQuantity(at, MATERIAL_STASH_SOURCE);
+            if (it.bag <= 0) return false;
+            var answer = liteBoxAnswer(it);
+            if (answer <= 0) return true;
+            g_liteSweep.ineligible[String(it.itemKey)] = answer === 2 ? LITE_FOREVER : Date.now() + 30 * 60000;
+            refused.push(it.itemKey + '（' + (LITE_BOX_REFUSAL[answer] || '游戏返回 ' + answer) + '）');
+            return false;
+        });
+        if (refused.length) liteSweepLog('材料箱：不收 ' + refused.join('、') + '，存普通仓库。');
+        if (!items.length) return;
         var bridge = resolveFullBackpackDepositBridge();
         if (!bridge.current) throw new Error('当前游戏版本不支持');
         var info = classInfo('', 'sj');
         var manager = info.klass && !info.klass.isNull() ? findStaticSingleton(info.klass, 'sj') : ptr(0);
         if (isObviouslyInvalidPtr(manager)) throw new Error('物品移动管理器尚未初始化');
         bridge.depositAll.fn(manager, 1, MATERIAL_STASH_SLOT_TYPE, bridge.depositAll.mi);
-        g_liteSweep.await = { uids: item.uids, count: item.count, deadlineAt: Date.now() + 10000 };
+        g_liteSweep.await = { items: items, deadlineAt: Date.now() + 10000 };
         g_lastDepositResult = '已把背包材料交给材料箱，等待确认';
+        liteSweepSettle();   // 游戏当场就放好，马上核对，不给新掉落混进来的机会
     } catch (e) {
         g_liteSweep.backoffUntil = Date.now() + 30 * 60000;
         liteSweepLog('材料箱存放失败：' + chineseError(e) + '；30 分钟内材料照旧存普通仓库。');
@@ -2904,7 +2975,7 @@ function liteBossPick() {
         t.stones = liteBossStones(rows, t.keys);
         if (t.stones - t.amount < a.keep) continue;
         if (!liteBossUnlocked(t)) {
-            a.skip[name] = Infinity;
+            a.skip[name] = LITE_FOREVER;
             liteBossLog(liteBossStageName(name) + ' 还没解锁，跳过；解锁后点一次“开始”再看');
             continue;
         }
@@ -4209,6 +4280,18 @@ def patch(src):
         "        return;\n"
         "    }\n")
     rep("label += '/Lv.' + (g.level || g.levelKey);", "label += '/Lv.' + (g.levelKey === LITE_TOP.key ? '80~90' : g.level || g.levelKey);")
+    # 存仓能叠就叠：挑格子时带上物品，只挪叠得下的数量，叠不上去就改放空格
+    rep("    var target = orderedStashTarget(bridge);\n", "    var target = orderedStashTarget(bridge, row, source);\n")
+    rep("    var pageIndex = target.pageIndex;\n    item.failureContext.sourceIndex",
+        "    var pageIndex = target.pageIndex;\n"
+        "    if (target.room) source.quantity = Math.min(source.quantity, target.room);\n"
+        "    item.failureContext.sourceIndex")
+    rep("        stashKind:'stash',\n", "        stashKind:'stash',stacked:!!target.room,\n")
+    rep("            g_depositPending=null;\n            throw new Error(pending.requestError||('存仓未确认",
+        "            if (pending.stacked) { liteStackRefused(pending); return; }\n"
+        "            g_depositPending=null;\n            throw new Error(pending.requestError||('存仓未确认")
+    rep("            : ('仓库 ' + (pageIndex + 1) + ' 第 ' + ((flatIndex % STASH_PAGE_SIZE) + 1) + ' 格。')));",
+        "            : ('仓库 ' + (pageIndex + 1) + ' 第 ' + ((flatIndex % STASH_PAGE_SIZE) + 1) + ' 格' + (pending.stacked ? '，叠在原有的上面。' : '。'))));")
     # 8. 主线程队列认识“回普通图”任务
     rep("                    } else if (item.action === 'autoPlagueStageSwitch') {\n"
         "                        processAutoPlagueStageSwitch(item);",

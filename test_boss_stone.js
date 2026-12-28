@@ -24,7 +24,7 @@ function world(cfg, opts) {
         chests: {}, drop: 2, uid: 1, other: false, passes: 0, maps: 0, opens: 0, altar: null, scans: 0, refuse: false, guarded: false, moving: false, cube: false, plagueOkAt: 0 }, opts);
     class D extends Date { constructor(...a) { a.length ? super(...a) : super(w.now); } static now() { return w.now; } }
     const caches = {};
-    const c = vm.createContext({
+    const c = vm.createContext({ LITE_FOREVER: 8e15,
         w, liteLoadoutWear: () => { w.wears = (w.wears || 0) + 1; }, Date: D, g_running: true, g_queue: [], channelLog: (k, s) => { assert.equal(k, '自动打Boss'); w.logs.push(s); }, chineseError: e => e.message, tbhNewBuild: () => true, ensureUpdateHook: () => true,
         automationCycleBusy: () => w.other || c.g_queue.length > 0, liteSynthesisBusy: () => false, sharedGameActionWaiting: () => false, bossReturnActionBusy: () => false, liteAltarOthersBusy: () => w.other,
         mapSwitchMutationBusy: () => false, liteMapSafeAt: () => (w.switchedAt || 0) + 10 * SEC, recordMapSwitchDispatch: () => { w.switchedAt = w.now; }, liteCubeHold: () => w.cube,
