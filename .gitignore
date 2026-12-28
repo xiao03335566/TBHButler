@@ -10,6 +10,7 @@ tbh_butler_config.json
 tbh_butler_prices.json
 tbh_butler_tradeship.json
 tbh_butler_crafted.jsonl
+tbh_butler_worn_*.json
 auto_synthesis_*
 *.log
 *.log.old

@@ -3,7 +3,7 @@
 const test = require('node:test'), assert = require('node:assert'), fs = require('fs'), vm = require('vm'), path = require('path');
 const src = fs.readFileSync(path.join(__dirname, 'tbh_butler.js'), 'utf8');
 const cut = (a, b) => { const i = src.indexOf(a), j = src.indexOf(b, i); assert.ok(i > 0 && j > i, a); return src.slice(i, j); };
-const boss = cut('// ==== TBH Butler: 自动打灵魂石 Boss ====', '// ==== TBH Butler: 卡住的任务自己松开 ====');
+const boss = cut('// ==== TBH Butler: 自动打灵魂石 Boss ====', '// ==== TBH Butler: 打 Boss 换装 ====');
 const altar = cut('// ==== TBH Butler: 公会祭坛 ====', '// ==== TBH Butler: 自动打灵魂石 Boss ====');
 const back = cut('function liteFightBack(', '\nfunction liteAltarFightPoll(');
 const limits = cut('var LITE_ALTAR_FIGHT = {', '\nfunction liteAltarFightBridge(');
@@ -25,7 +25,7 @@ function world(cfg, opts) {
     class D extends Date { constructor(...a) { a.length ? super(...a) : super(w.now); } static now() { return w.now; } }
     const caches = {};
     const c = vm.createContext({
-        w, Date: D, g_running: true, g_queue: [], channelLog: (k, s) => { assert.equal(k, '自动打Boss'); w.logs.push(s); }, chineseError: e => e.message, tbhNewBuild: () => true, ensureUpdateHook: () => true,
+        w, liteLoadoutWear: () => { w.wears = (w.wears || 0) + 1; }, Date: D, g_running: true, g_queue: [], channelLog: (k, s) => { assert.equal(k, '自动打Boss'); w.logs.push(s); }, chineseError: e => e.message, tbhNewBuild: () => true, ensureUpdateHook: () => true,
         automationCycleBusy: () => w.other || c.g_queue.length > 0, liteSynthesisBusy: () => false, sharedGameActionWaiting: () => false, bossReturnActionBusy: () => false, liteAltarOthersBusy: () => w.other,
         mapSwitchMutationBusy: () => false, liteMapSafeAt: () => (w.switchedAt || 0) + 10 * SEC, recordMapSwitchDispatch: () => { w.switchedAt = w.now; }, liteCubeHold: () => w.cube,
         runAutoPlagueMapPass: () => { w.maps++; if (c.g_autoPlagueMapEnabled) w.stage = PLAGUE; return true; }, enqueueBoxOpen: () => { w.opens++; if (w.onOpen) w.onOpen(); return 'queued'; },
@@ -42,6 +42,7 @@ function world(cfg, opts) {
                 const keys = x.stones.split(' ').map(Number).reverse(), key = keys.find(k => w.bag[k] > 0);   // 不可交易的先用
                 assert.ok(key, '没有灵魂石还进场');
                 w.bag[key]--;
+                assert.equal(w.wears, w.enters.length + 1, '进场前没叫换装');
                 w.enters.push({ stage: x.info.stageKey, key, at: w.now });
                 if (w.refuse) return;
                 w.stage = Object.assign({ name: 'Boss' }, x.info); w.fightEnd = w.now + w.fightMs;

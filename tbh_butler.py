@@ -20,7 +20,7 @@ import steam_cloud
 import tray
 
 APP_NAME = 'TBH小管家'
-VERSION = '1.0.24'
+VERSION = '1.0.28'
 CREDIT = '基于 buguniaoOVO/TBHHelper（TBH助手，by 阿丸AWan）二次开发'
 GAME_EXE = 'taskbarhero.exe'
 STEAM_APP_ID = '3678970'  # TaskbarHero 的 Steam 编号
@@ -89,6 +89,9 @@ DEFAULTS = {
     'bossFight': False,
     'bossTargets': {key: True for key, _ in BOSS_TARGETS},
     'bossKeepStones': 0,
+    # 打 Boss 换装：没按过“记成 Boss 套”就什么都不做
+    'bossSwap': True,
+    'bossLoadouts': {},   # {'steam:号': 那一套}
     'corrosionCategoryRules': {
         'equipment': {'enabled': True, 'maxGrade': 6},
         'accessory': {'enabled': True, 'maxGrade': 4},
@@ -251,6 +254,17 @@ def stone_material_text(own, difficulty):
     return text + '做下一个还差%s。' % '、'.join(lack)
 
 
+def loadout_text(loadouts):
+    """记下的 Boss 套有什么，写在按钮旁边。"""
+    parts = []
+    for one in loadouts.values():
+        boxes = sum(uid != '0' for uid in one['boxes'])
+        relics = sum(uid != '0' for row in one['sockets'] for uid in row)
+        skills = len(one.get('skills') or {})
+        parts.append('圣物匣 %d 个、圣物 %d 件、%s' % (boxes, relics, '%d 个英雄的技能' % skills if skills else '没记技能（重新点一次按钮）'))
+    return '已记下：' + '；'.join(parts) if parts else '还没记，现在不会换'
+
+
 def craft_material_keys(max_grade):
     """制作用的矿石、锭：物品键 14xxxx，千位是品级（0 普通、1 罕见、2 稀有）。"""
     keys = []
@@ -321,6 +335,9 @@ def runtime_config(cfg, trade_state=None, crafted_uids=()):
     out['liteBoss'] = bool(cfg.get('bossFight'))
     out['liteBossTargets'] = [key for key, _ in BOSS_TARGETS if targets.get(key, True)]
     out['liteBossKeep'] = max(0, int(cfg.get('bossKeepStones', 0)))
+    # 打 Boss 换装：换之前那套按账号写在程序旁边的 tbh_butler_worn_*.json，闪退了也换得回来
+    out['liteLoadout'] = bool(cfg.get('bossSwap', True))
+    out['liteLoadoutDir'] = os.path.join(APP_DIR, '')
     out['normalStageKey'] = ((int(cfg.get('normalDifficulty', 3)) + 1) * 1000 +
                              int(cfg.get('normalAct', 3)) * 100 + int(cfg.get('normalStage', 9)))
     # 交易船：一次检查放一件，按价格从高到低；不设价格上限
@@ -810,7 +827,7 @@ class TradeState:
             self._save()
 
 
-LOG_CHANNELS = ('[自动合成]', '[自动存仓]', '[自动腐蚀]', '[自动开箱]', '[自动地图]', '[自动周期]', '[自动交易船]', '[自动制作]', '[公会祭坛]', '[自动打Boss]')
+LOG_CHANNELS = ('[自动合成]', '[自动存仓]', '[自动腐蚀]', '[自动开箱]', '[自动地图]', '[自动周期]', '[自动交易船]', '[自动制作]', '[公会祭坛]', '[自动打Boss]', '[Boss换装]')
 LOG_KEYWORDS = ('合成', '存仓', '腐蚀', '开箱', '失败', '错误', '不可用', '等待游戏登录')
 SYNTH_PAUSE_RESTART_SECONDS = 600
 CUBE_NOT_READY_SECONDS = 60   # 刚登录时魔方还没加载好，隔 1 分钟再接；5 次还不行就按 10 分钟一次
@@ -849,11 +866,12 @@ RESTART_MAX_IN_WINDOW = 3
 
 
 class Instance:
-    def __init__(self, pid, log, js_source, history, trade_state=None):
+    def __init__(self, pid, log, js_source, history, trade_state=None, loadouts=None):
         self.pid = pid
         self.log = log
         self.history = history
         self.trade_state = trade_state
+        self.loadouts = loadouts
         self.market_key = None
         self.last_trade_text = ''
         self.session = frida.attach(pid)
@@ -905,6 +923,10 @@ class Instance:
             self.log('[%d] [自动交易船] 已放上交易船：%s，参考价 ¥%.2f（冷却结束后进 Steam 库存）' % (
                 self.pid, payload.get('marketName') or ('物品编号 %s' % payload.get('itemKey')),
                 float(payload.get('priceCny') or 0)))
+            return
+        if kind == 'lite_loadout_boss':
+            if self.loadouts:
+                self.loadouts.put((self.pid, payload['account'], payload['boss']))
             return
         if kind == 'lite_craft_done':
             items = getattr(self.history, 'items', {}) or {}
@@ -969,6 +991,7 @@ class Controller(threading.Thread):
         self.trade_view = {}
         self.trade_view_at = 0
         self.cmds = queue.Queue()
+        self.loadouts = queue.Queue()   # 游戏里读到的 Boss 套，界面线程存进设置
         self.instances = {}
         self.enabled = False
         self.js_source = open(JS_PATH, encoding='utf-8').read()
@@ -1044,6 +1067,16 @@ class Controller(threading.Thread):
                 except Exception as e:
                     self.log('[%d] 读取物品数量失败：%s' % (pid, e))
             self.item_view = view
+        elif kind == 'loadout':
+            if not self.instances:
+                self.log('[Boss换装] 没连上游戏，没记。先点“开始”。')
+            for pid, inst in self.instances.items():
+                try:
+                    said = inst.api.liteloadoutcapture()
+                except Exception as e:
+                    said = '出错：%s' % e
+                if said:
+                    self.log('[%d] [Boss换装] 没记：%s' % (pid, said))
         elif kind == 'refresh_prices':
             self.market.request(force=True)
         elif kind == 'quit':
@@ -1090,7 +1123,7 @@ class Controller(threading.Thread):
             if not self.ready_to_attach(pid, now):
                 continue
             try:
-                self.instances[pid] = Instance(pid, self.log, self.js_source, self.history, self.trade_state)
+                self.instances[pid] = Instance(pid, self.log, self.js_source, self.history, self.trade_state, self.loadouts)
                 self.new_pids.pop(pid, None)
                 self.log('已连接游戏进程 %d' % pid)
             except Exception as e:
@@ -1702,6 +1735,15 @@ class App(tk.Tk):
             '每打一次用 1 个灵魂石，不可交易的先用。从左到右一种一种打，打完回到原来的关卡（开着自动地图就由它决定）。'
             '难度没解锁的跳过；连着 2 次没掉章节首领宝箱就当打不过，那一种先停。改完点“保存并应用设置”。')).grid(
             row=2, column=0, columnspan=7, sticky='w', **pad)
+        s = ttk.LabelFrame(root, text='打 Boss 换装（3-10 和公会 Boss，自动打、自己点进去都换）')
+        s.pack(fill='x', **pad)
+        self.check(s, 'bossSwap', '进 Boss 前换上 Boss 套，打完换回').grid(row=0, column=0, sticky='w', **pad)
+        ttk.Button(s, text='把现在穿的记成 Boss 套', command=self.on_loadout).grid(row=0, column=1, sticky='w', **pad)
+        self.loadout_note = ttk.Label(s, text=loadout_text(self.cfg['bossLoadouts']))
+        self.loadout_note.grid(row=0, column=2, sticky='w', **pad)
+        ttk.Label(s, foreground='#666', wraplength=800, text=(
+            '在游戏里换好打 Boss 的圣物匣、圣物和技能，点按钮记下，再换回平时的。记的是当时装着的技能，不用另配预设。'
+            '背包和仓库要留 8 个以上空格。打完放回原来那格，锁定的也能换，锁还在。记下的圣物不腐蚀、不上交易船。')).grid(row=1, column=0, columnspan=3, sticky='w', **pad)
         f = ttk.LabelFrame(root, text='自动制作丰饶灵魂石（进资源圣所用）')
         f.pack(fill='x', **pad)
         self.check(f, 'craftAbundance', '材料够就做，难度').grid(row=0, column=0, sticky='w', **pad)
@@ -1722,6 +1764,15 @@ class App(tk.Tk):
         self.stone_flow_tree = self.tree(root, ('物品', '品级', '现有', '近24小时掉落', '全部掉落', '近24小时做出', '全部做出'),
                                          (230, 70, 70, 110, 90, 110, 90), 12)
         self.stone_flow_tree.pack(fill='both', expand=True, **pad)
+
+    def on_loadout(self):
+        self.ctl.cmds.put(('loadout', None))
+
+    def save_loadout(self, pid, account, boss):
+        self.cfg['bossLoadouts'][account] = boss   # 后台线程用的是同一份，重启游戏后也认
+        save_config(self.cfg)
+        self.loadout_note.configure(text=loadout_text(self.cfg['bossLoadouts']))
+        self.logger('[%d] [Boss换装] 记好了：%s。现在可以换回平时的了。' % (pid, loadout_text({account: boss})[4:]))
 
     def refresh_stones(self):
         self.ctl.cmds.put(('itemcounts', None))
@@ -1920,6 +1971,8 @@ class App(tk.Tk):
             names = [name for key, name in BOSS_TARGETS if cfg['bossTargets'][key]]
             self.logger('自动打 Boss：%s，每种留 %d 个灵魂石，多出来的去打 3-10' % (
                 '、'.join(names) or '一种都没选，不会打', runtime_config(cfg)['liteBossKeep']))
+        if cfg.get('bossSwap') and cfg['bossLoadouts']:
+            self.logger('打 Boss 换装：进 3-10 和公会 Boss 前换上记下的那套，打完换回（%s）' % loadout_text(cfg['bossLoadouts'])[4:])
 
     def on_stop(self):
         self.ctl.cmds.put(('stop', None))
@@ -1975,6 +2028,11 @@ class App(tk.Tk):
             if follow:
                 self.log_text.see('end')
             self.log_text.configure(state='disabled')
+        try:
+            while True:
+                self.save_loadout(*self.ctl.loadouts.get_nowait())
+        except queue.Empty:
+            pass
         self.render_status()
         self.after(500, self.pump)
 
@@ -2001,7 +2059,7 @@ class App(tk.Tk):
                 rows.append('  合成已暂停：%s' % syn['paused'])
             ms = s.get('materialStash') or {}
             for label, part in (('合成', syn), ('存仓', dep), ('材料箱', ms), ('腐蚀', cor), ('开箱', box), ('地图', plague),
-                                ('交易船', trade), ('制作', craft), ('祭坛', s.get('altar') or {}), ('打 Boss', s.get('boss') or {})):
+                                ('交易船', trade), ('制作', craft), ('祭坛', s.get('altar') or {}), ('打 Boss', s.get('boss') or {}), ('换装', s.get('loadout') or {})):
                 if part.get('last'):
                     last = str(part['last'])
                     rows.append('  %s：%s' % (label, last[len(label) + 1:] if last.startswith(label + '：') else last))

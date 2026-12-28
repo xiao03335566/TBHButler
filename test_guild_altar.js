@@ -20,7 +20,7 @@ function world(cfg, opts) {
         guildReady: true, guildLoads: 0, guildAnswers: true, helpLoads: 0, fightMs: 2 * MIN, reserving: 0, plagueOkAt: 0, returns: [], record: true, passes: 0, now: T0, logs: [], stones: [], busyByte: 0, claiming: 0, loadedAt: T0 - HOUR, loads: 0, claims: [], inGuild: 1,
         guild: 'g1', objects: true, other: false, autoLoad: true, newBuild: true, skew: 0, toast: null }, opts);
     class D extends Date { constructor(...a) { a.length ? super(...a) : super(w.now); } static now() { return w.now; } }
-    const c = vm.createContext({
+    const c = vm.createContext({ liteLoadoutWear: () => { w.wears = (w.wears || 0) + 1; },
         w, Date: D, g_running: true, g_queue: [], channelLog: (k, s) => w.logs.push(s), chineseError: e => e.message,
         tbhNewBuild: () => w.newBuild, ensureUpdateHook: () => true, automationCycleBusy: () => w.other, liteSynthesisBusy: () => false,
         sharedGameActionWaiting: () => false, runAutomationCyclePass: () => { w.passes++; return 15000; }, startLoop: () => 'ok', il2cppString: p => p || '',
@@ -46,6 +46,7 @@ function world(cfg, opts) {
     c.liteAltarFightBridge = () => ({ allowHelper: m(() => w.allow), helpList: m((p, slot) => { assert.ok(w.guildReady, '公会信息没读就去读名单'); w.helpLoads++; w.helpFor = w.stones.find(s => s.slot === slot).id; }),
         inBossFlag: { readU8: () => 0 }, stageGroup: m(slot => 193000 + slot), precheck: m((id, group) => { assert.ok(group > 193000);  const x = w.enterCode; if (typeof x === 'function') return x(); return x; }),
         challenge: m((p, slot, helper, index, party) => {
+            assert.equal(w.wears, w.challenges.length + 1, '进场前没叫换装');
             w.challenges.push({ slot, helper, index, party, at: w.now });
             if (w.refuse) { w.toast(w.refuse); return; }
             const from = w.stage; w.stage = BOSS; w.fightEnd = w.now + w.fightMs;
