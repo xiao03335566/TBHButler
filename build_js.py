@@ -2282,12 +2282,14 @@ var LITE_ALTAR = {
         claim: { rva: 0xa76dc0, methodName: 'prs', argCount: 2, result: 'System.Void', params: ['System.Int32', 'System.String'] },
         toast: { rva: 0xa78840, methodName: 'psl', argCount: 1, result: 'System.Void', params: ['System.String'] }
     },
+    // 领奖回包里真正发给你的那几件，返回 List<bgq>：物品编号 +0x10、数量 +0x20
+    reward: { granted: { rva: 0xa8f740, className: 'bgr', methodName: 'pus', argCount: 3, result: 'System.Collections.Generic.List<bgq>', params: ['IReadOnlyList<bgp>', 'List<System.Int32>', 'Func<System.Int32,System.Boolean>'] } },
     claimDelayMs: 60000, firstCheckMs: 30000, loadTimeoutMs: 60000, claimTimeoutMs: 90000,
     // 领不到时隔多久再试；用完就按检查间隔试
     retryMs: [5 * 60000, 15 * 60000, 60 * 60000]
 };
 var g_liteAltar = { enabled: false, intervalMs: 90 * 60000, nextCheckAt: 0, queued: false, wait: null, stones: [], failures: {},
-    offsetMs: 0, count: 0, last: '', said: '', toast: '', bridge: null, toastHook: null,
+    offsetMs: 0, count: 0, last: '', said: '', toast: '', bridge: null, toastHook: null, rewardHook: null, reward: null,
     fight: false, fights: {}, fought: 0, fightBridge: null };
 
 function liteAltarLog(text) { g_liteAltar.last = text; channelLog('公会祭坛', text); }
@@ -2447,6 +2449,7 @@ function liteAltarDelay(next) {
 
 function liteAltarLoad(o) {
     var b = liteAltarBridge();
+    liteAltarWatchReward();
     if (!b.inGuild.fn(b.inGuild.mi)) {
         // 刚登录时公会信息还没到，也会读成没加入，先多看几次
         if (g_liteAltar.noGuild++ < 3) return liteAltarRetryCheck('还没读到公会，2 分钟后再看祭坛', 2 * 60000);
@@ -2468,6 +2471,28 @@ function liteAltarWatchToast() {
         if (liteAltarClaiming() || liteAltarFightWait()) g_liteAltar.toast = il2cppString(args[0]);
     } });
 }
+// 领到了什么：回包处理完就读，等存进材料箱、和旧的叠在一起就分不出来了。你自己点领取的也记
+function liteAltarWatchReward() {
+    if (g_liteAltar.rewardHook) return;
+    try {
+        var m = liteAltarResolve(LITE_ALTAR.reward).granted;
+        g_liteAltar.rewardHook = Interceptor.attach(m.ptr, { onLeave: function (list) {
+            try {
+                var made = readListObjects(list, 64).map(function (x) { return { itemKey: x.add(0x10).readS32(), count: x.add(0x20).readS32() }; });
+                if (liteAltarClaiming()) g_liteAltar.reward = made;
+                else if (made.length) liteAltarSayReward('你自己领了祭坛奖励', made);
+            } catch (e) {}
+        } });
+    } catch (e) {
+        g_liteAltar.rewardHook = {}; // 只是记不下领到什么，领奖照常
+        liteAltarLog('读不到领奖内容，日志里只写领没领到：' + chineseError(e));
+    }
+}
+// 物品名字在外面的助手里，发过去由它写日志
+function liteAltarSayReward(text, made) {
+    g_liteAltar.last = text;
+    send({ type: 'lite_altar_reward', text: text, made: made });
+}
 function liteAltarClaim(o) {
     var b = liteAltarBridge(), due = liteAltarDue();
     if (!due) return;
@@ -2476,7 +2501,9 @@ function liteAltarClaim(o) {
     if (!s || !s.joined || s.claimed) { g_liteAltar.stones = liteAltarStones(o.model); g_liteAltar.nextCheckAt = 0; return; }
     if (o.presenter.add(0xb1).readU8()) return; // 你自己正在点领取
     liteAltarWatchToast();
+    liteAltarWatchReward();
     g_liteAltar.toast = '';
+    g_liteAltar.reward = null;
     g_liteAltar.wait = { kind: 'claim', at: Date.now(), id: s.id, name: liteAltarName(s) };
     liteAltarLog('开始领取' + liteAltarName(s) + '的奖励。');
     b.claim.fn(o.presenter, s.slot, s.ptr, b.claim.mi);
@@ -2502,7 +2529,10 @@ function liteAltarPoll(o) {
         a.count++;
         delete a.failures[w.id];
         a.stones = liteAltarStones(o.model);
-        liteAltarLog('已领取' + w.name + '的奖励' + (a.toast ? '，游戏提示：' + a.toast : '') + '。');
+        var done = '已领取' + w.name + '的奖励' + (a.toast ? '，游戏提示：' + a.toast : '');
+        if (a.reward && a.reward.length) liteAltarSayReward(done, a.reward);
+        else liteAltarLog(done + '，没读到领到了什么。');
+        a.reward = null;
         return;
     }
     if (!s && waited >= 3000) {

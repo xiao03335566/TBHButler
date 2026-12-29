@@ -20,7 +20,7 @@ import steam_cloud
 import tray
 
 APP_NAME = 'TBH小管家'
-VERSION = '1.0.32'
+VERSION = '1.0.33'
 CREDIT = '基于 buguniaoOVO/TBHHelper（TBH助手，by 阿丸AWan）二次开发'
 GAME_EXE = 'taskbarhero.exe'
 STEAM_APP_ID = '3678970'  # TaskbarHero 的 Steam 编号
@@ -899,6 +899,16 @@ class Instance:
         self.detached = True
         self.log('进程 %d 已断开：%s' % (self.pid, reason))
 
+    def _item_text(self, rows):
+        items = getattr(self.history, 'items', {}) or {}
+        names = []
+        for row in rows or []:
+            name, _, grade = items.get(str(row.get('itemKey')), ['物品 %s' % row.get('itemKey'), '', ''])
+            grade = row.get('grade') or grade
+            count = int(row.get('count') or 1)
+            names.append(('%s（%s）' % (name, grade) if grade else name) + (' ×%d' % count if count > 1 else ''))
+        return '、'.join(names)
+
     def _on_message(self, message, data):
         if message.get('type') == 'error':
             self.log('进程 %d 脚本错误：%s' % (self.pid, message.get('description')))
@@ -932,16 +942,12 @@ class Instance:
                 self.loadouts.put((self.pid, payload['account'], payload['boss'], payload['back']))
             return
         if kind == 'lite_craft_done':
-            items = getattr(self.history, 'items', {}) or {}
             if payload.get('made'):
                 self.history.record_crafted(self.pid, payload['made'])
-            names = []
-            for row in payload.get('made') or []:
-                name, _, grade = items.get(str(row.get('itemKey')), [str(row.get('itemKey')), '', ''])
-                grade = row.get('grade') or grade
-                names.append(('%s（%s）' % (name, grade) if grade else name) +
-                             (' ×%d' % row['count'] if int(row.get('count') or 1) > 1 else ''))
-            self.log('[%d] [自动制作] 做出：%s' % (self.pid, '、'.join(names) or '（扫描里没看到新物品）'))
+            self.log('[%d] [自动制作] 做出：%s' % (self.pid, self._item_text(payload.get('made')) or '（扫描里没看到新物品）'))
+            return
+        if kind == 'lite_altar_reward':
+            self.log('[%d] [公会祭坛] %s，领到：%s。' % (self.pid, text, self._item_text(payload.get('made'))))
             return
         if kind == 'auto_synthesis_log' and text and text.startswith('[自动交易船]'):
             # 交易船每轮都会报一次状态，同一句话不重复刷屏

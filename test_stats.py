@@ -85,6 +85,16 @@ def test_altar_channel_is_logged():
     assert altar in src and '[公会祭坛]' in tbh_butler.LOG_CHANNELS
 
 
+def test_altar_reward_is_named_in_log(history):
+    """领到的东西要写名字和品质，不认识的写编号。"""
+    logs = []
+    inst = tbh_butler.Instance.__new__(tbh_butler.Instance)
+    inst.pid, inst.log, inst.history = 7, logs.append, history
+    inst._on_message({'type': 'send', 'payload': {'type': 'lite_altar_reward', 'text': '已领取第 1 格（甲 献祭）的奖励', 'made': [
+        {'itemKey': 134001, 'count': 1}, {'itemKey': 160205, 'count': 2}, {'itemKey': 999999, 'count': 1}]}}, None)
+    assert logs == ['[7] [公会祭坛] 已领取第 1 格（甲 献祭）的奖励，领到：不朽铭文卷轴（不朽）、公会纪念币（不朽） ×2、物品 999999。']
+
+
 def test_crafted_uids_survive_restart(history):
     history.record_crafted(1, [{'itemKey': 503091, 'count': 1, 'uid': '509617364167960000'}])
     with open(history.crafted_path, 'a', encoding='utf-8') as f:

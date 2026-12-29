@@ -17,7 +17,7 @@ function plague(w, x, record) {
 }
 function world(cfg, opts) {
     const w = Object.assign({ stage: NORMAL, settling: false, helpers: [], helpStatus: 2, allow: 1, enterCode: 0, party: [601, 401, 201], challenges: [],
-        guildReady: true, guildLoads: 0, guildAnswers: true, helpLoads: 0, fightMs: 2 * MIN, reserving: 0, plagueOkAt: 0, returns: [], record: true, passes: 0, now: T0, logs: [], stones: [], busyByte: 0, claiming: 0, loadedAt: T0 - HOUR, loads: 0, claims: [], inGuild: 1,
+        guildReady: true, guildLoads: 0, guildAnswers: true, helpLoads: 0, fightMs: 2 * MIN, reserving: 0, plagueOkAt: 0, returns: [], record: true, passes: 0, now: T0, logs: [], sent: [], stones: [], busyByte: 0, claiming: 0, loadedAt: T0 - HOUR, loads: 0, claims: [], inGuild: 1,
         guild: 'g1', objects: true, other: false, autoLoad: true, newBuild: true, skew: 0, toast: null }, opts);
     class D extends Date { constructor(...a) { a.length ? super(...a) : super(w.now); } static now() { return w.now; } }
     const c = vm.createContext({ liteLoadoutWear: () => { w.wears = (w.wears || 0) + 1; },
@@ -28,11 +28,15 @@ function world(cfg, opts) {
         g_instantKillEnabled: false, g_godModeEnabled: false, g_waveLockEnabled: false, g_autoPlagueMapEnabled: false, g_bossReturnDispatching: false, g_autoPlagueUiRoute: null, g_autoPlagueSwitchQueued: false, g_autoPlaguePortalCloseQueued: false, liteMapSafeAt: () => 0,
         currentAutoBossStage: () => w.stage, liteStageName: s => s.name, resolveAutoBossStageBridge: () => ({ cacheByKey: { fn: k => k },
             validatePlague: { fn: () => (w.now < w.plagueOkAt ? 7 : 0) }, returnScene: { fn: () => assert.fail('neg 进不了瘟疫') } }),
-        isBadPtr: p => !p, Interceptor: { attach: (p, cb) => { w.toast = t => cb.onEnter([t]); return {}; } },
+        isBadPtr: p => !p, Interceptor: { attach: (p, cb) => {
+            if (cb.onLeave) { w.hooks = (w.hooks || 0) + 1; w.grant = rows => cb.onLeave(rows); } else w.toast = t => cb.onEnter([t]);
+            return {}; } },
+        send: p => w.sent.push(p), readListObjects: rows => rows.map(([key, n]) => ({ add: o => ({ readS32: () => o === 0x10 ? key : o === 0x20 ? n : assert.fail('读错位置') }) })),
     });
     vm.runInContext(src.slice(start, end), c);
     const at = o => ({ readU8: () => o === 0x10 ? w.busyByte : o === 0xb0 ? w.reserving : w.claiming, off: o });
     c.liteAltarObjects = () => w.objects ? { presenter: { add: at }, model: { add: at } } : null;
+    c.liteAltarResolve = () => { if (w.noReward) throw new Error('签名不匹配'); return { granted: { ptr: 'pus' } }; };
     c.liteAltarDate = () => w.loadedAt;
     c.liteAltarStones = () => w.stones.map(s => ({ ...s, ptr: 'p' + s.id }));
     const m = fn => ({ fn, mi: 0, ptr: 0 });
@@ -347,4 +351,34 @@ test('自动打的入口对不上：只关掉打 Boss，领奖照常', () => {
     w.run(HOUR);
     assert.equal(w.claims.length, 1);
     assert.equal(w.logs.filter(s => /自动打 Boss 用不了，先关掉/.test(s)).length, 1);
+});
+
+test('领到了什么：回包里的物品发给助手写日志，只说一次', () => {
+    const w = world(null, { stones: [stone({ readyAt: T0 - HOUR })] });
+    w.onClaim = () => { w.grant([[134001, 1], [160205, 2]]); w.stones[0].claimed = true; };
+    w.run(3 * HOUR);
+    assert.equal(w.hooks, 1);
+    assert.deepEqual(JSON.parse(JSON.stringify(w.sent)), [{ type: 'lite_altar_reward', text: '已领取第 1 格（甲 献祭）的奖励', made: [{ itemKey: 134001, count: 1 }, { itemKey: 160205, count: 2 }] }]);
+    assert.ok(!w.logs.some(s => /已领取/.test(s)));
+    assert.equal(w.c.g_liteAltar.count, 1);
+});
+
+test('你自己点领取的也记下来；上一次的内容不会算到下一次头上', () => {
+    const w = world(null, { stones: [stone({ readyAt: T0 + HOUR })] });
+    w.run(MIN);
+    w.grant([[132001, 1]]);
+    assert.match(w.sent[0].text, /你自己领了/);
+    w.onClaim = () => { w.stones[0].claimed = true; };
+    w.run(2 * HOUR);
+    assert.equal(w.sent.length, 1);
+    assert.ok(w.logs.some(s => /已领取第 1 格.*没读到领到了什么/.test(s)), w.logs.join('\n'));
+});
+
+test('读领奖内容的入口对不上：说一次，领奖照常', () => {
+    const w = world(null, { stones: [stone({ readyAt: T0 - HOUR })], noReward: true });
+    w.onClaim = () => { w.stones[0].claimed = true; };
+    w.run(4 * HOUR);
+    assert.equal(w.claims.length, 1);
+    assert.equal(w.logs.filter(s => /读不到领奖内容/.test(s)).length, 1);
+    assert.equal(w.c.g_liteAltar.count, 1);
 });
