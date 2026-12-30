@@ -397,8 +397,29 @@ orderedStashTarget = function (bridge, row, source) {
 };
 
 // 同一种材料先叠到仓库里没满的那堆上。游戏的移动接口碰到目标格是同一个编号就自己合并，
-// 普通仓库每格最多 5 个（StashCache.nio 写死的）；编号不同它会对调，所以只认同编号。
+// 编号不同它会对调，所以只认同编号。普通仓库每格最多几个：以前一律 5 个，2026-12-30 起按物品算
+// （灵魂石碎片 50 个，别的材料还是 5 个），问游戏自己的 xr.cwix(物品键)，问不到按 5 个。
 var LITE_STASH_STACK = 5;
+var LITE_STACK_LIMIT = { rva: 0x944690, className: 'xr', methodName: 'cwix', argCount: 1 };
+var g_liteStackLimit = { method: null, failed: false };
+function liteStashStackLimit(itemKey) {
+    var s = g_liteStackLimit;
+    if (s.failed || !tbhNewBuild()) return LITE_STASH_STACK;
+    try {
+        if (!s.method) {
+            var method = resolveCubeBridgeMethod(LITE_STACK_LIMIT);
+            verifyManagedMethodShape('xr.cwix', method, 'System.Int32', ['System.Int32']);
+            method.fn = new NativeFunction(method.ptr, 'int', ['int', 'pointer']);
+            s.method = method;
+        }
+        var count = s.method.fn(Number(itemKey), s.method.mi) | 0;
+        return count > 0 && count <= 999 ? count : LITE_STASH_STACK;
+    } catch (e) {
+        s.failed = true;
+        depositLog('自动存仓：问不到每格能叠几个（' + chineseError(e) + '），按 5 个算。');
+        return LITE_STASH_STACK;
+    }
+}
 var g_liteNoStack = {};   // 叠不上去的材料：物品键 -> 到什么时候为止不再试
 function liteStashStackTarget(row, source, limit, hasEmpty) {
     if (!row || !source || !liteIsMaterialKey(row) || g_liteNoStack[String(row.itemKey)] > Date.now()) return null;
@@ -406,17 +427,18 @@ function liteStashStackTarget(row, source, limit, hasEmpty) {
     var places = now && now.sources || [];
     var from = places.filter(function (p) { return p.source === '背包' && p.index === source.index; })[0];
     if (!from) return null;
+    var most = liteStashStackLimit(row.itemKey);
     // 合并后两边的锁会并到一起，所以锁的状态不一样就不叠
     var stacks = places.filter(function (p) {
-        return p.source === '仓库' && p.index >= 0 && p.index < limit && p.quantity < LITE_STASH_STACK && !p.locked === !from.locked;
+        return p.source === '仓库' && p.index >= 0 && p.index < limit && p.quantity < most && !p.locked === !from.locked;
     });
-    var room = stacks.reduce(function (sum, p) { return sum + LITE_STASH_STACK - p.quantity; }, 0);
+    var room = stacks.reduce(function (sum, p) { return sum + most - p.quantity; }, 0);
     // 叠不完、剩下的还得占一格，那就整堆放空格，少动一次
     if (!room || (hasEmpty && room < from.quantity)) return null;
     stacks.sort(function (a, b) { return b.quantity - a.quantity || a.index - b.index; });
-    var fit = stacks.filter(function (p) { return p.quantity + from.quantity <= LITE_STASH_STACK; })[0] || stacks[stacks.length - 1];
+    var fit = stacks.filter(function (p) { return p.quantity + from.quantity <= most; })[0] || stacks[stacks.length - 1];
     var target = stashTargetFromFlatIndex(fit.index);
-    target.room = LITE_STASH_STACK - fit.quantity;
+    target.room = most - fit.quantity;
     return target;
 }
 function liteStackRefused(pending) {
@@ -871,7 +893,7 @@ function liteMaterialStashUnlocked() {
 
 // 问游戏某种材料能不能进材料箱，只查不放（xy.mby -> EAddMaterialStashResult，0 是能放）。
 // 只在游戏主线程调用；这版游戏没有核对过的接口就返回 -1（不知道）。旁边的 mbz 签名一样但会真的放进去，所以按地址核对
-var LITE_BOX_ASK = { rva: 0x979140, className: 'xy', methodName: 'mby', argCount: 4 };
+var LITE_BOX_ASK = { rva: 0x9789b0, className: 'xy', methodName: 'mby', argCount: 4 };
 var LITE_BOX_REFUSAL = { 1: '没有材料箱 DLC', 2: '游戏的材料箱里没有它的格子', 3: '箱里那格的编号对不上', 5: '箱里放满了' };
 function liteBoxAnswer(it) {
     if (!tbhNewBuild()) return -1;
@@ -2272,18 +2294,18 @@ liteProcessCraft = function () {
 # 都走游戏自己的入口：读取 = 红点检查用的 bgh.prg，领奖 = “领取奖励”按钮用的 bgh.prs（到没到点、领没领过它自己再查一遍）。
 ALTAR_JS = r"""
 // ==== TBH Butler: 公会祭坛 ====
-// 只有 2026-12-24 这版（载入大小 120963072）核对过，别的版本不开
+// 只有 2026-12-30 这版（载入大小 121319424）核对过，别的版本不开
 var LITE_ALTAR = {
     presenter: 'bgh', model: 'bgf',
     methods: {
-        inGuild: { rva: 0xa759b0, methodName: 'pri', argCount: 0, result: 'System.Boolean', params: [] },
-        guildId: { rva: 0xa758f0, methodName: 'prh', argCount: 0, result: 'System.String', params: [] },
-        load: { rva: 0xa75840, methodName: 'prg', argCount: 1, result: 'UniTaskVoid', params: ['System.String'] },
-        claim: { rva: 0xa76dc0, methodName: 'prs', argCount: 2, result: 'System.Void', params: ['System.Int32', 'System.String'] },
-        toast: { rva: 0xa78840, methodName: 'psl', argCount: 1, result: 'System.Void', params: ['System.String'] }
+        inGuild: { rva: 0xa76870, methodName: 'pri', argCount: 0, result: 'System.Boolean', params: [] },
+        guildId: { rva: 0xa767b0, methodName: 'prh', argCount: 0, result: 'System.String', params: [] },
+        load: { rva: 0xa76700, methodName: 'prg', argCount: 1, result: 'UniTaskVoid', params: ['System.String'] },
+        claim: { rva: 0xa77c80, methodName: 'prs', argCount: 2, result: 'System.Void', params: ['System.Int32', 'System.String'] },
+        toast: { rva: 0xa79700, methodName: 'psl', argCount: 1, result: 'System.Void', params: ['System.String'] }
     },
     // 领奖回包里真正发给你的那几件，返回 List<bgq>：物品编号 +0x10、数量 +0x20
-    reward: { granted: { rva: 0xa8f740, className: 'bgr', methodName: 'pus', argCount: 3, result: 'System.Collections.Generic.List<bgq>', params: ['IReadOnlyList<bgp>', 'List<System.Int32>', 'Func<System.Int32,System.Boolean>'] } },
+    reward: { granted: { rva: 0xa90610, className: 'bgr', methodName: 'pus', argCount: 3, result: 'System.Collections.Generic.List<bgq>', params: ['IReadOnlyList<bgp>', 'List<System.Int32>', 'Func<System.Int32,System.Boolean>'] } },
     claimDelayMs: 60000, firstCheckMs: 30000, loadTimeoutMs: 60000, claimTimeoutMs: 90000,
     // 领不到时隔多久再试；用完就按检查间隔试
     retryMs: [5 * 60000, 15 * 60000, 60 * 60000]
@@ -2548,14 +2570,14 @@ function liteAltarPoll(o) {
 // 走“挑战”按钮的同一个入口 psg(格, 助战成员, 站位, 上阵英雄)：占用助战、进场、失败退还助战都由游戏自己做
 var LITE_ALTAR_FIGHT = {
     methods: {
-        allowHelper: { rva: 0xa78590, methodName: 'psi', argCount: 1, result: 'System.Boolean', params: ['System.Int32'] },
-        helpList: { rva: 0xa77340, methodName: 'prv', argCount: 1, result: 'System.Void', params: ['System.Int32'] },
-        challenge: { rva: 0xa77f80, methodName: 'psg', argCount: 4, result: 'System.Void', params: ['System.Int32', 'System.String', 'System.Int32', 'System.Int32[]'] },
-        precheck: { rva: 0x992930, className: 'zn', methodName: 'naq', argCount: 4, result: 'EGuildBossEntryResult',
+        allowHelper: { rva: 0xa79450, methodName: 'psi', argCount: 1, result: 'System.Boolean', params: ['System.Int32'] },
+        helpList: { rva: 0xa78200, methodName: 'prv', argCount: 1, result: 'System.Void', params: ['System.Int32'] },
+        challenge: { rva: 0xa78e40, methodName: 'psg', argCount: 4, result: 'System.Void', params: ['System.Int32', 'System.String', 'System.Int32', 'System.Int32[]'] },
+        precheck: { rva: 0x992210, className: 'zn', methodName: 'naq', argCount: 4, result: 'EGuildBossEntryResult',
             params: ['System.String', 'System.Int32', 'System.DateTime', 'System.Int32'] },
-        myGuild: { rva: 0xbb05c0, className: 'bqj', methodName: 'onj', argCount: 2, result: 'UniTask', params: ['GetMyGuildRequest', 'System.Threading.CancellationToken'] },
-        stageGroup: { rva: 0xa6da50, className: 'bfg', methodName: 'php', argCount: 1, result: 'System.Int32', params: ['System.Int32'] },
-        party: { rva: 0x937fd0, className: 'xj', methodName: 'lrd', argCount: 0, result: 'System.Int32[]', params: [] }
+        myGuild: { rva: 0xbb1e80, className: 'bqj', methodName: 'onj', argCount: 2, result: 'UniTask', params: ['GetMyGuildRequest', 'System.Threading.CancellationToken'] },
+        stageGroup: { rva: 0xa6e910, className: 'bfg', methodName: 'php', argCount: 1, result: 'System.Int32', params: ['System.Int32'] },
+        party: { rva: 0x9376c0, className: 'xj', methodName: 'lrd', argCount: 0, result: 'System.Int32[]', params: [] }
     },
     stageType: 9, maxTries: 2, minLeftMs: 5 * 60000, soloLeftMs: 2 * 3600000, retryMs: 10 * 60000,
     guildTimeoutMs: 30000, listTimeoutMs: 30000, enterTimeoutMs: 3 * 60000, enteringTimeoutMs: 90000,
@@ -2930,10 +2952,10 @@ BOSS_JS = r"""
 // 没进去也算用掉了，隔很久才再试，最多两次。
 var LITE_BOSS = {
     methods: {
-        unlocked: { rva: 0x99dc90, className: 'zn', methodName: 'neq', argCount: 1, result: 'System.Boolean', params: ['System.Int32'] },
-        plagueUnlocked: { rva: 0x954120, className: 'PlaguelandsController', methodName: 'mga', argCount: 1, result: 'System.Boolean', params: ['StageCache'] },
-        guarded: { rva: 0xf2a380, className: 'StageBoxRequestAbuseGuard', methodName: 'jaa', argCount: 1, result: 'System.Boolean', params: ['System.Single'] },
-        switching: { rva: 0x8b7710, className: 'StageManager', methodName: 'kof', argCount: 0, result: 'System.Boolean', params: [] }
+        unlocked: { rva: 0x99d570, className: 'zn', methodName: 'neq', argCount: 1, result: 'System.Boolean', params: ['System.Int32'] },
+        plagueUnlocked: { rva: 0x953990, className: 'PlaguelandsController', methodName: 'mga', argCount: 1, result: 'System.Boolean', params: ['StageCache'] },
+        guarded: { rva: 0xf3bd70, className: 'StageBoxRequestAbuseGuard', methodName: 'jaa', argCount: 1, result: 'System.Boolean', params: ['System.Single'] },
+        switching: { rva: 0x8b6710, className: 'StageManager', methodName: 'kof', argCount: 0, result: 'System.Boolean', params: [] }
     },
     checkMs: 60000, gapMs: 10000, fullCheckMs: 15000, laterMs: 5 * 60000, enterTimeoutMs: 3 * 60000, enteringTimeoutMs: 60000,
     failMs: 30 * 60000, noChestMs: 60 * 60000, pauseMs: 15 * 60000, fightTimeoutMs: 60 * 60000, chestMs: 5000
@@ -3222,25 +3244,25 @@ LOADOUT_JS = r"""
 // 进 Boss 前换上记下的那套圣物匣、圣物、装备（含饰品）和技能，打完换回来。自动打、自己点进去的都换：
 // 点关卡（zn.ndu）和祭坛“挑战”（bgh.psg）都挂了钩子，在游戏真正进场之前换；没赶上就进场后再换。
 // 圣物和装备走存仓那个移动入口（tc.kcy），装备只认“当前选中的英雄”，所以换谁先选中谁，换完选回来。技能用游戏自带的技能预设，做法和点预设按钮（SkillPreset.xxi）一样。
-// 换之前先把原来那套写进文件，中途闪退、重启也换得回来。只有 2026-12-24 这版核对过。
+// 换之前先把原来那套写进文件，中途闪退、重启也换得回来。只有 2026-12-30 这版核对过。
 var LITE_LOADOUT = {
     methods: {
-        worn: { rva: 0x962120, className: 'Relic', methodName: 'mld', argCount: 2, result: 'System.UInt64', params: ['TaskbarHero.ESlotType', 'System.Int32'] },
-        check: { rva: 0x8a9fc0, className: 'tc', methodName: 'kcz', argCount: 1, result: 'TaskbarHero.ValidationResult', params: ['TaskbarHero.MoveRequest'] },
-        hero: { rva: 0x934ef0, className: 'xj', methodName: 'lpy', argCount: 1, result: 'zx', params: ['System.Int32'] },
-        heroName: { rva: 0x9b0870, className: 'zx', methodName: 'noc', argCount: 0, result: 'System.String', params: [] },
-        gearAt: { rva: 0x9b0b20, className: 'zx', methodName: 'noj', argCount: 1, result: 'System.UInt64', params: ['System.Int32'] },
-        picked: { rva: 0x934f60, className: 'xj', methodName: 'lpz', argCount: 0, result: 'zx', params: [] },
-        pick: { rva: 0x935370, className: 'xj', methodName: 'lqc', argCount: 1, result: 'System.Void', params: ['zx'] },
-        presetIndex: { rva: 0x9b0730, className: 'zx', methodName: 'nnx', argCount: 0, result: 'System.Int32', params: [] },
-        setPresetIndex: { rva: 0x9b3140, className: 'zx', methodName: 'npe', argCount: 1, result: 'System.Void', params: ['System.Int32'] },
-        skillAt: { rva: 0x9b0970, className: 'zx', methodName: 'nog', argCount: 1, result: 'System.Int32', params: ['System.Int32'] },
-        skillAttr: { rva: 0x925c40, className: 'we', methodName: 'kzj', argCount: 2, result: 'TaskbarHero.AttributeCache', params: ['System.Int32', 'System.Int32'] },
-        equipSkill: { rva: 0x9a0c00, className: 'AttributeCache', methodName: 'nle', argCount: 1, result: 'System.Boolean', params: ['System.Int32'] },
-        takeSkill: { rva: 0x9a0c80, className: 'AttributeCache', methodName: 'nlf', argCount: 0, result: 'System.Boolean', params: [] },
-        findPreset: { rva: 0xcefbe0, className: 'SkillPreset', methodName: 'xxu', argCount: 2, result: 'SkillPresetSaveData', params: ['System.Int32', 'System.Int32'] },
-        savePreset: { rva: 0xceff80, className: 'SkillPreset', methodName: 'xxw', argCount: 2, result: 'System.Void', params: ['zx', 'System.Int32'] },
-        loadPreset: { rva: 0xcf02b0, className: 'SkillPreset', methodName: 'xxx', argCount: 2, result: 'System.Void', params: ['zx', 'System.Int32'] }
+        worn: { rva: 0x961990, className: 'Relic', methodName: 'mld', argCount: 2, result: 'System.UInt64', params: ['TaskbarHero.ESlotType', 'System.Int32'] },
+        check: { rva: 0x8a8fc0, className: 'tc', methodName: 'kcz', argCount: 1, result: 'TaskbarHero.ValidationResult', params: ['TaskbarHero.MoveRequest'] },
+        hero: { rva: 0x9345e0, className: 'xj', methodName: 'lpy', argCount: 1, result: 'zx', params: ['System.Int32'] },
+        heroName: { rva: 0x9b0230, className: 'zx', methodName: 'noc', argCount: 0, result: 'System.String', params: [] },
+        gearAt: { rva: 0x9b04e0, className: 'zx', methodName: 'noj', argCount: 1, result: 'System.UInt64', params: ['System.Int32'] },
+        picked: { rva: 0x934650, className: 'xj', methodName: 'lpz', argCount: 0, result: 'zx', params: [] },
+        pick: { rva: 0x934a60, className: 'xj', methodName: 'lqc', argCount: 1, result: 'System.Void', params: ['zx'] },
+        presetIndex: { rva: 0x9b00f0, className: 'zx', methodName: 'nnx', argCount: 0, result: 'System.Int32', params: [] },
+        setPresetIndex: { rva: 0x9b2b00, className: 'zx', methodName: 'npe', argCount: 1, result: 'System.Void', params: ['System.Int32'] },
+        skillAt: { rva: 0x9b0330, className: 'zx', methodName: 'nog', argCount: 1, result: 'System.Int32', params: ['System.Int32'] },
+        skillAttr: { rva: 0x9268e0, className: 'we', methodName: 'kzj', argCount: 2, result: 'TaskbarHero.AttributeCache', params: ['System.Int32', 'System.Int32'] },
+        equipSkill: { rva: 0x9a04e0, className: 'AttributeCache', methodName: 'nle', argCount: 1, result: 'System.Boolean', params: ['System.Int32'] },
+        takeSkill: { rva: 0x9a0560, className: 'AttributeCache', methodName: 'nlf', argCount: 0, result: 'System.Boolean', params: [] },
+        findPreset: { rva: 0xce8e50, className: 'SkillPreset', methodName: 'xxu', argCount: 2, result: 'SkillPresetSaveData', params: ['System.Int32', 'System.Int32'] },
+        savePreset: { rva: 0xce91f0, className: 'SkillPreset', methodName: 'xxw', argCount: 2, result: 'System.Void', params: ['zx', 'System.Int32'] },
+        loadPreset: { rva: 0xce9520, className: 'SkillPreset', methodName: 'xxx', argCount: 2, result: 'System.Void', params: ['zx', 'System.Int32'] }
     },
     boxType: 7, relicType: 8, gearType: 5, boxes: 2, sockets: 8,
     gearNames: ['武器', '副手', '头盔', '铠甲', '手套', '鞋子', '项链', '耳环', '戒指', '护腕'],
@@ -3851,9 +3873,11 @@ stopLoop = function () {
 # 2026-12-17 版（载入大小 127385600）首次适配；2026-12-21 17:33 更新（载入大小 120930304，Steam build 27565965）
 # 类名基本没变，方法名、字段名整体平移了 0~45 位，下面的表按新版逐个对过签名和字段类型。
 # 2026-12-24 更新（载入大小 120963072，Steam build 27620430）：名字和字段偏移都没变，只有一部分方法地址挪了。
+# 2026-12-30 更新（载入大小 121319424，Steam build 27757818）：用到的名字都没变，方法地址全挪了；
+# 魔方 Cube 的静态字段从 0x1b0 起整体后移 8；仓库每格能叠几个改成按物品算。
 # 交易船在新版里仍强制关闭。旧版（114753536）走原来的名字，不受影响。
 NEW_BUILD_JS = r"""
-var TBH_NEW_BUILD_SIZE = 120963072;
+var TBH_NEW_BUILD_SIZE = 121319424;
 function tbhNewBuild() { try { return GA.size === TBH_NEW_BUILD_SIZE; } catch (e) { return false; } }
 var TBH_NEW_NAMES = {
     sj: 'tc', '<>9__19_0': '<>9__21_0', vq: 'xl', binj: 'bwqe', zc: 'bco',
@@ -3867,38 +3891,38 @@ var TBH_NEW_NAMES = {
 var TBH_NEW_TYPES = { "xo.StageCache": "zt.StageCache" };
 function tbhType(t) { return tbhNewBuild() && TBH_NEW_TYPES.hasOwnProperty(t) ? TBH_NEW_TYPES[t] : t; }
 var TBH_NEW_STAGE = {
-    validateEnter: { rva: 0x99ad50, className: 'zn', methodName: 'nds', argCount: 1 },
-    enterStage: { rva: 0x99b130, className: 'zn', methodName: 'ndu', argCount: 2 },
-    validatePlague: { rva: 0x99aeb0, className: 'zn', methodName: 'ndt', argCount: 1 },
-    returnScene: { rva: 0x99c8f0, className: 'zn', methodName: 'neg', argCount: 2 }
+    validateEnter: { rva: 0x99a630, className: 'zn', methodName: 'nds', argCount: 1 },
+    enterStage: { rva: 0x99aa10, className: 'zn', methodName: 'ndu', argCount: 2 },
+    validatePlague: { rva: 0x99a790, className: 'zn', methodName: 'ndt', argCount: 1 },
+    returnScene: { rva: 0x99c1d0, className: 'zn', methodName: 'neg', argCount: 2 }
 };
 function tbhName(n) { return tbhNewBuild() && TBH_NEW_NAMES.hasOwnProperty(n) ? TBH_NEW_NAMES[n] : n; }
 function tbhExchangeOwner() {
     return tbhNewBuild() ? classInfo('TaskbarHero', 'SteamInventoryAdapter') : classInfo('', 'zw');
 }
 var TBH_NEW_ANCHORS = [
-    {ns:'', owner:'tc', name:'kcy', argc:2, rva:0x8a9ce0, result:'System.Void'},
-    {ns:'TaskbarHero.UI', owner:'StageBox', name:'ykh', argc:1, rva:0xd0d820, result:'System.Void'},
-    {ns:'', owner:'xy', name:'mbw', argc:0, rva:0x978db0, result:'System.Boolean'}
+    {ns:'', owner:'tc', name:'kcy', argc:2, rva:0x8a8ce0, result:'System.Void'},
+    {ns:'TaskbarHero.UI', owner:'StageBox', name:'ykh', argc:1, rva:0xd19be0, result:'System.Void'},
+    {ns:'', owner:'xy', name:'mbw', argc:0, rva:0x978620, result:'System.Boolean'}
 ];
-var TBH_NEW_MOVE_REQUEST = {rva:0x8a9ce0, className:'tc', methodName:'kcy', argCount:2};
-var TBH_NEW_DEPOSIT_ALL = {rva:0x8ad580, className:'tc', methodName:'kdo', argCount:2};
+var TBH_NEW_MOVE_REQUEST = {rva:0x8a8ce0, className:'tc', methodName:'kcy', argCount:2};
+var TBH_NEW_DEPOSIT_ALL = {rva:0x8ac560, className:'tc', methodName:'kdo', argCount:2};
 // 新版魔方接口（Cube 全是静态方法），按声明顺序和签名逐个核对过
 var TBH_NEW_SYNTHESIS = {
-    selectRecipe: { rva: 0x8fe8d0, methodName: 'lhm', argCount: 1 },
-    selectSpecificRecipe: { rva: 0x8feb60, methodName: 'lhn', argCount: 1 },
-    selectSynthesisType: { rva: 0x8fcce0, methodName: 'lgt', argCount: 1 },
-    reset: { rva: 0x911c50, methodName: 'lmg', argCount: 0 },
-    addSlot: { rva: 0x9083e0, methodName: 'lkc', argCount: 2 },
-    executeBackend: { rva: 0x90b140, methodName: 'lko', argCount: 0 },
-    triggerRecipe: { rva: 0x903890, methodName: 'liw', argCount: 1 },
-    refreshRecipe: { rva: 0x9003a0, methodName: 'lhy', argCount: 1 },
-    busy: { rva: 0x8f8ab0, methodName: 'lep', argCount: 0 },
-    getSlotList: { rva: 0x8f8a10, methodName: 'len', argCount: 0 },
-    getSlotUid: { rva: 0x9a0e40, namespace: 'TaskbarHero', className: 'CubeInData', methodName: 'nmi', argCount: 0 },
-    getSlotItem: { rva: 0x908680, methodName: 'lkd', argCount: 2 },
-    getItemUid: { rva: 0x941e80, className: 'xo', methodName: 'lvo', argCount: 0 },
-    getItemTier: { rva: 0x942050, className: 'xo', methodName: 'lvz', argCount: 0 }
+    selectRecipe: { rva: 0x8fdfa0, methodName: 'lhm', argCount: 1 },
+    selectSpecificRecipe: { rva: 0x8fe230, methodName: 'lhn', argCount: 1 },
+    selectSynthesisType: { rva: 0x8fc3b0, methodName: 'lgt', argCount: 1 },
+    reset: { rva: 0x911320, methodName: 'lmg', argCount: 0 },
+    addSlot: { rva: 0x907ab0, methodName: 'lkc', argCount: 2 },
+    executeBackend: { rva: 0x90a810, methodName: 'lko', argCount: 0 },
+    triggerRecipe: { rva: 0x902f60, methodName: 'liw', argCount: 1 },
+    refreshRecipe: { rva: 0x8ffa70, methodName: 'lhy', argCount: 1 },
+    busy: { rva: 0x8f7fe0, methodName: 'lep', argCount: 0 },
+    getSlotList: { rva: 0x8f7f40, methodName: 'len', argCount: 0 },
+    getSlotUid: { rva: 0x9a0720, namespace: 'TaskbarHero', className: 'CubeInData', methodName: 'nmi', argCount: 0 },
+    getSlotItem: { rva: 0x907d50, methodName: 'lkd', argCount: 2 },
+    getItemUid: { rva: 0x941560, className: 'xo', methodName: 'lvo', argCount: 0 },
+    getItemTier: { rva: 0x941730, className: 'xo', methodName: 'lvz', argCount: 0 }
 };
 var g_tbhSynthesisRowsApplied = false;
 function tbhApplyNewSynthesisRows() {
@@ -3913,7 +3937,7 @@ function tbhWrapTrigger(triggerRecipe) {
 }
 // 新版污染值：PlaguelandsController.bwul(yf) +0x10 是 ObscuredLong，用游戏自己的解密函数读
 // （ACTk ObscuredLong.op_Implicit(ObscuredLong):Int64）
-var TBH_NEW_OBSCURED_LONG_DECRYPT = 0x7520e0;
+var TBH_NEW_OBSCURED_LONG_DECRYPT = 0x7510e0;
 function tbhCubeStaticPtr(name) {
     var info = runtimeClassFields(findClassByEnumeratedName('', 'Cube'));
     var fi = info.fieldInfos[tbhName(name)];
@@ -4133,7 +4157,7 @@ def patch_new_build(src):
     rep("        var method = resolveCubeBridgeMethod(LITE_STASH_PAGES);\n"
         "        verifyManagedMethodShape('Stash.lau', method, 'System.Int32', []);",
         "        var method = resolveCubeBridgeMethod(tbhNewBuild()\n"
-        "            ? { rva: 0x9a7180, className: 'Stash', methodName: 'nhy', argCount: 0 } : LITE_STASH_PAGES);\n"
+        "            ? { rva: 0x9a6aa0, className: 'Stash', methodName: 'nhy', argCount: 0 } : LITE_STASH_PAGES);\n"
         "        verifyManagedMethodShape('Stash.lau', method, 'System.Int32', []);")
     # 材料箱开关 wb.kbz -> xy.mbw（新版有同签名的假方法，按地址核对）
     rep("    var wb = findClassByEnumeratedName('', 'wb');\n"
@@ -4144,7 +4168,7 @@ def patch_new_build(src):
         "    if (isBadPtr(wb)) throw new Error('材料箱管理类未找到');\n"
         "    var mi = il2cpp.classGetMethod(wb, Memory.allocUtf8String(tbhNewBuild() ? 'mbw' : 'kbz'), 0);\n"
         "    if (isBadPtr(mi)) throw new Error('材料箱开关接口未找到');\n"
-        "    if (tbhNewBuild() && !methodPtr(mi).equals(B.add(0x978db0))) throw new Error('材料箱开关接口地址不对');")
+        "    if (tbhNewBuild() && !methodPtr(mi).equals(B.add(0x978620))) throw new Error('材料箱开关接口地址不对');")
     # ===== 合成（魔方）=====
     rep("    if (g_synthesisBridgeResolved) return g_synthesisBridgeResolved;\n    var profile = synthesisBridgeProfile();",
         "    if (g_synthesisBridgeResolved) return g_synthesisBridgeResolved;\n    tbhApplyNewSynthesisRows();\n    var profile = synthesisBridgeProfile();")
@@ -4160,8 +4184,8 @@ def patch_new_build(src):
         "        triggerRecipe.fn = tbhNewBuild() ? tbhWrapTrigger(triggerRecipe) : new NativeFunction(triggerRecipe.ptr, 'void', ['pointer']);")
     rep("    var recipe = staticData.add(bridge.current ? 0x128 : 0x140).readPointer();\n"
         "    var actualType = staticData.add(bridge.current ? 0x244 : 0x254).readS32();",
-        "    var recipe = staticData.add(bridge.current ? (tbhNewBuild() ? 0x1d8 : 0x128) : 0x140).readPointer();\n"
-        "    var actualType = staticData.add(bridge.current ? (tbhNewBuild() ? 0x300 : 0x244) : 0x254).readS32();")
+        "    var recipe = staticData.add(bridge.current ? (tbhNewBuild() ? 0x1e0 : 0x128) : 0x140).readPointer();\n"
+        "    var actualType = staticData.add(bridge.current ? (tbhNewBuild() ? 0x308 : 0x244) : 0x254).readS32();")
     rep("findMethodInfoByClassMethod('', 'xp', 'lel')", "findMethodInfoByClassMethod('', tbhName('xp'), tbhName('lel'))")
     rep("runtimeClassFields(cubeClass).fields.bike;", "runtimeClassFields(cubeClass).fields[tbhName('bike')];")
     rep("runtimeClassFields(il2cpp.methodGetClass(bridge.selectRecipe.mi)).fields.bikk;",
@@ -4172,23 +4196,23 @@ def patch_new_build(src):
         "runtimeClassFields(il2cpp.objectGetClass(subRecipe)).fields[tbhName('blby')];")
     # ===== 腐蚀 =====
     rep("    bridge.busy = method('', 'Cube', 'jix', 0x962470, 'bool', ['pointer']);",
-        "    bridge.busy = tbhNewBuild() ? method('', 'Cube', 'lep', 0x8f8ab0, 'bool', ['pointer']) :\n"
+        "    bridge.busy = tbhNewBuild() ? method('', 'Cube', 'lep', 0x8f7fe0, 'bool', ['pointer']) :\n"
         "        method('', 'Cube', 'jix', 0x962470, 'bool', ['pointer']);")
-    rep("'CorrosionFunctionResult', 'Initialize', 0xaaafd0,", "'CorrosionFunctionResult', 'Initialize', tbhNewBuild() ? 0x9f40f0 : 0xaaafd0,")
-    rep("'CorrosionFunctionResult', 'get_IsSuccess', 0xaab660,", "'CorrosionFunctionResult', 'get_IsSuccess', tbhNewBuild() ? 0x9f4780 : 0xaab660,")
-    rep("'CorrosionFunctionResult', 'get_Error', 0xaaac80,", "'CorrosionFunctionResult', 'get_Error', tbhNewBuild() ? 0x9ba850 : 0xaaac80,")
-    rep("'CorrosionFunctionResult', 'get_PollutionValue', 0xaab690,", "'CorrosionFunctionResult', 'get_PollutionValue', tbhNewBuild() ? 0x7ba4e0 : 0xaab690,")
+    rep("'CorrosionFunctionResult', 'Initialize', 0xaaafd0,", "'CorrosionFunctionResult', 'Initialize', tbhNewBuild() ? 0x9f3b80 : 0xaaafd0,")
+    rep("'CorrosionFunctionResult', 'get_IsSuccess', 0xaab660,", "'CorrosionFunctionResult', 'get_IsSuccess', tbhNewBuild() ? 0x9f4210 : 0xaab660,")
+    rep("'CorrosionFunctionResult', 'get_Error', 0xaaac80,", "'CorrosionFunctionResult', 'get_Error', tbhNewBuild() ? 0x9ba210 : 0xaaac80,")
+    rep("'CorrosionFunctionResult', 'get_PollutionValue', 0xaab690,", "'CorrosionFunctionResult', 'get_PollutionValue', tbhNewBuild() ? 0x7b94e0 : 0xaab690,")
     rep("    bridge.progress = method('', 'wh', 'khk', 0xa36230, 'int64', ['pointer', 'pointer']);\n"
         "    bridge.recipeType = method('', 'xp', 'lel', 0xa86a40, 'int', ['pointer', 'pointer']);",
         "    bridge.progress = tbhNewBuild() ? tbhNewPollutionReader() : method('', 'wh', 'khk', 0xa36230, 'int64', ['pointer', 'pointer']);\n"
-        "    bridge.recipeType = tbhNewBuild() ? method('', 'zu', 'nlt', 0x9ad9b0, 'int', ['pointer', 'pointer']) :\n"
+        "    bridge.recipeType = tbhNewBuild() ? method('', 'zu', 'nlt', 0x9ad370, 'int', ['pointer', 'pointer']) :\n"
         "        method('', 'xp', 'lel', 0xa86a40, 'int', ['pointer', 'pointer']);")
     rep("    var controllerField = fields.birr;", "    var controllerField = fields[tbhName('birr')];")
     rep("    var progressField = controllerFields.biry;", "    var progressField = controllerFields[tbhName('biry')];")
     # 后台选腐蚀配方：新版配方目录 bwln / 当前配方 bwlr
     rep("    if (info.fields.bikg !== 0x108 || info.fields.bikk !== 0x128 ||",
-        "    if (info.fields[tbhName('bikg')] !== (tbhNewBuild() ? 0x1b8 : 0x108) ||\n"
-        "            info.fields[tbhName('bikk')] !== (tbhNewBuild() ? 0x1d8 : 0x128) ||")
+        "    if (info.fields[tbhName('bikg')] !== (tbhNewBuild() ? 0x1c0 : 0x108) ||\n"
+        "            info.fields[tbhName('bikk')] !== (tbhNewBuild() ? 0x1e0 : 0x128) ||")
     n = src.count("info.fieldInfos.bikg")
     rep("info.fieldInfos.bikg", "info.fieldInfos[tbhName('bikg')]", n)
     n = src.count("info.fieldInfos.bikk")
@@ -4226,7 +4250,7 @@ def patch_new_build(src):
         "    if (tbhNewBuild()) Object.keys(TBH_NEW_STAGE).forEach(function (k) { AUTO_BOSS_STAGE_BRIDGE_CURRENT[k] = TBH_NEW_STAGE[k]; });\n"
         "    if (synthesisBridgeProfile() === SYNTHESIS_BRIDGE_CURRENT) {")
     rep("    var row = resolveCubeBridgeMethod({className:'xi', methodName:'kvw', argCount:3, rva:0xa4f080});",
-        "    var row = resolveCubeBridgeMethod(tbhNewBuild() ? {className:'zn', methodName:'nci', argCount:3, rva:0x996270} :\n"
+        "    var row = resolveCubeBridgeMethod(tbhNewBuild() ? {className:'zn', methodName:'nci', argCount:3, rva:0x995b50} :\n"
         "        {className:'xi', methodName:'kvw', argCount:3, rva:0xa4f080});")
     rep("            params[2] !== 'System.Boolean' || resultType !== 'System.Void') {",
         "            params[2] !== 'System.Boolean' || resultType !== (tbhNewBuild() ? 'Cysharp.Threading.Tasks.UniTaskVoid' : 'System.Void')) {")
@@ -4238,7 +4262,7 @@ def patch_new_build(src):
 
     # StageNode：手动选关 iko -> jtd，入场回调 iku -> jte
     rep("        methodName: 'iko', argCount: 0, rva: 0x8fe860});",
-        "        methodName: tbhName('iko'), argCount: 0, rva: tbhNewBuild() ? 0xf6a2b0 : 0x8fe860});")
+        "        methodName: tbhName('iko'), argCount: 0, rva: tbhNewBuild() ? 0xf7fe60 : 0x8fe860});")
     rep("findMethodInfo('TaskbarHero', 'StageNode', 'iku', 1);", "findMethodInfo('TaskbarHero', 'StageNode', tbhName('iku'), 1);")
     rep("cstr(il2cpp.methodGetName(currentCallbackMethod)) !== 'iku' ||", "cstr(il2cpp.methodGetName(currentCallbackMethod)) !== tbhName('iku') ||")
 
