@@ -45,6 +45,7 @@ TaskBarHero（TBH: Task Bar Hero）的 Windows 挂机助手，自动合成、存
 | 保护能卖的物品 | 符合出售条件的物品不合成、不腐蚀，交易船关着也有效 |
 | 卡住自动恢复 | 服务器报错关不掉、有箱子 20 分钟开不掉、或游戏窗口 2 分钟没有响应时，等云存档传完再重开游戏；2 小时最多 3 次 |
 | 最小化到托盘 | 勾上顶部的“最小化到托盘”，最小化后任务栏里不显示，只留右下角的托盘图标；点图标打开窗口，右键可以开始、停止、退出。默认关 |
+| 自动更新 | 打开时和每天查一次本仓库有没有新版，有就在右下角出现“更新到 v…”，点一下自动下载、核对 SHA-256、替换并重开，设置和记录都保留。旧版改名为“…-上一版.exe”留在旁边。不会不问就更新，自动检查可以关 |
 | 让开魔方 | 你开着魔方窗口时，脚本停下合成、腐蚀、制作和存仓，关上后继续 |
 
 
@@ -59,7 +60,7 @@ TaskBarHero（TBH: Task Bar Hero）的 Windows 挂机助手，自动合成、存
 
 ## 下载和使用
 
-1. 到 [Releases](https://github.com/xiao03335566/TBHButler/releases/latest) 下载 `TBHButler.exe`，放进一个可写的文件夹（别放 `Program Files`）。
+1. 到 [Releases](https://github.com/xiao03335566/TBHButler/releases/latest) 下载 `TBHButler.exe`，放进一个可写的文件夹（别放 `Program Files`）。从 1.0.37 起，以后的新版可以在程序里更新，不用再来这里下载。
 2. 从 Steam 打开游戏并登录角色。
 3. 关掉原版 `TBH助手.exe`，两个同时开会抢着操作。
 4. 打开小管家，检查设置后点“开始”；想停就点“停止”。
@@ -70,7 +71,7 @@ TaskBarHero（TBH: Task Bar Hero）的 Windows 挂机助手，自动合成、存
 
 想沿用原版助手的设置，把它的 `auto_synthesis_config.json` 放到小管家旁边再打开。
 
-程序会访问 `tbhindex.com`（市场价）和 `open.er-api.com`（汇率），不发送账号信息。日志、`tbh_butler_config.json`、`tbh_butler_tradeship.json` 和 `tbh_butler_worn_*.json`（文件名里也有）可能带 Steam ID 和物品编号，提 issue 前请先打码。
+程序会访问 `tbhindex.com`（市场价）、`open.er-api.com`（汇率）和 `github.com`（检查、下载更新），不发送账号信息。日志、`tbh_butler_config.json`、`tbh_butler_tradeship.json` 和 `tbh_butler_worn_*.json`（文件名里也有）可能带 Steam ID 和物品编号，提 issue 前请先打码。
 
 ### 打 Boss 换装怎么用
 

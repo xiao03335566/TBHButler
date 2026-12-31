@@ -18,9 +18,10 @@ import frida
 
 import steam_cloud
 import tray
+import updater
 
 APP_NAME = 'TBH小管家'
-VERSION = '1.0.36'
+VERSION = '1.0.37'
 CREDIT = '基于 buguniaoOVO/TBHHelper（TBH助手，by 阿丸AWan）二次开发'
 GAME_EXE = 'taskbarhero.exe'
 STEAM_APP_ID = '3678970'  # TaskbarHero 的 Steam 编号
@@ -133,6 +134,7 @@ DEFAULTS = {
     'scanJitterSeconds': 3,
     'autoStart': False,
     'minimizeToTray': False,
+    'autoUpdateCheck': True,
     # 自动交易船：把物品放进游戏的交易船，冷却结束后进 Steam 库存
     'autoTradeShip': False,
     'autoTradeShipIntervalMinutes': 3,
@@ -1540,6 +1542,8 @@ class App(tk.Tk):
         self.market = MarketService(self.logger)
         self.market.start()
         self.trade_state = TradeState()
+        self.updater = updater.Updater(VERSION, os.path.abspath(sys.executable) if FROZEN else '', self.logger)
+        self.reopen = None   # 更新完要重开：带什么参数
         self.build()
         self.ctl = Controller(self.logger, self.cfg, self.history, self.market, self.trade_state)
         self.ctl.start()
@@ -1589,7 +1593,10 @@ class App(tk.Tk):
         self.state_label = ttk.Label(top, text='未开始')
         self.state_label.pack(side='right')
 
-        ttk.Label(self, text='%s｜第三方工具，有封号风险' % CREDIT, foreground='#666666').pack(side='bottom', anchor='w', padx=8, pady=(0, 4))
+        foot = ttk.Frame(self)
+        foot.pack(side='bottom', fill='x', padx=8, pady=(0, 4))
+        ttk.Label(foot, text='%s｜第三方工具，有封号风险' % CREDIT, foreground='#666666').pack(side='left')
+        self.update_button = ttk.Button(foot, command=self.on_update)   # 有新版才放出来
 
         nb = ttk.Notebook(self)
         nb.pack(fill='both', expand=True, **pad)
@@ -1739,6 +1746,14 @@ class App(tk.Tk):
 
     def build_status(self, root, pad):
         """上面账号状态，下面日志；中间的分隔条可以上下拖。"""
+        bar = ttk.Frame(root)
+        bar.pack(side='bottom', fill='x', **pad)
+        self.check(bar, 'autoUpdateCheck', '自动检查更新（打开时和每天一次）').pack(side='left')
+        self.check_button = ttk.Button(bar, text='检查更新', command=self.updater.check)
+        self.check_button.pack(side='left', padx=6)
+        ttk.Button(bar, text='看更新内容', command=self.on_release_page).pack(side='left')
+        self.update_note = ttk.Label(bar, text='')
+        self.update_note.pack(side='left', padx=8)
         pane = ttk.PanedWindow(root, orient='vertical')
         pane.pack(fill='both', expand=True, **pad)
 
@@ -2238,6 +2253,33 @@ class App(tk.Tk):
         self.ctl.cmds.put(('quit', None))
         self.after(800, self.destroy)
 
+    def on_release_page(self):
+        os.startfile(self.updater.release['page'] if self.updater.release else updater.PAGE_PREFIX + 'latest')
+
+    def on_update(self):
+        if self.updater.can_install():
+            self.updater.install()
+        else:   # 从源码运行，或者那一版没有能核对的文件
+            self.on_release_page()
+
+    def render_update(self):
+        u = self.updater
+        if u.state == 'ready':
+            if self.reopen is None:
+                self.reopen = ['--start'] if self.ctl.enabled else []
+                self.on_close()
+            return
+        u.tick(self.vars['autoUpdateCheck'].get())
+        self.update_note.configure(text=u.text)
+        busy = u.state in ('checking', 'downloading')
+        self.check_button.configure(state='disabled' if busy else 'normal')
+        if u.state in ('found', 'downloading'):
+            self.update_button.configure(state='disabled' if busy else 'normal', text=(
+                '正在更新…' if busy else ('更新到 v%s' if u.can_install() else '下载 v%s') % u.release['version']))
+            self.update_button.pack(side='right')
+        else:
+            self.update_button.pack_forget()
+
     def on_minimize(self, event):
         """勾了“最小化到托盘”：最小化时从任务栏拿掉，只留托盘图标。图标放不出来就照旧留在任务栏。"""
         if event.widget is self and self.state() == 'iconic' and self.vars['minimizeToTray'].get() and self.tray.show():
@@ -2288,6 +2330,7 @@ class App(tk.Tk):
         if self.history.guild_changed and self.on_show.get(self.nb.select()) == self.refresh_guild:
             self.refresh_guild()
         self.render_status()
+        self.render_update()
         self.after(500, self.pump)
 
     def render_status(self):
@@ -2335,4 +2378,7 @@ class App(tk.Tk):
 
 if __name__ == '__main__':
     if not tray.show_hidden_app():   # 藏在托盘里的那个还在跑就叫它出来，不开第二个抢着操作
-        App().mainloop()
+        app = App()
+        app.mainloop()
+        if app.reopen is not None:   # 等自己收拾完、脚本从游戏里撤出来再开新的
+            updater.launch(app.updater.exe, app.reopen)
