@@ -2081,7 +2081,7 @@ function liteFillMaterials(bridge, item, batch) {
     for (var i = 0; i < units.length && picked.length < g_threshold; i++) {
         var unit = units[i], source = synthesisSources(unit)[0];
         if (!source || (batch.backpackSpaceRecovery && source.slotType !== 1)) continue;
-        var index = source.slotType === 6 ? Number(unit.itemKey) : source.index;
+        var index = source.index;
         var place = source.slotType + '#' + index;
         if (refused[place]) continue;
         var runtime = bridge.getSlotItem.fn(source.slotType, index, bridge.getSlotItem.mi);
@@ -2306,12 +2306,16 @@ var LITE_ALTAR = {
     },
     // 领奖回包里真正发给你的那几件，返回 List<bgq>：物品编号 +0x10、数量 +0x20
     reward: { granted: { rva: 0xa90610, className: 'bgr', methodName: 'pus', argCount: 3, result: 'System.Collections.Generic.List<bgq>', params: ['IReadOnlyList<bgp>', 'List<System.Int32>', 'Func<System.Int32,System.Boolean>'] } },
+    // 这一档祭坛每种身份各发几件：打 Boss +0x34、献祭 +0x38、击杀 +0x58、助战 +0x5c
+    amounts: { info: { rva: 0xa6e870, className: 'bfg', methodName: 'pho', argCount: 1, result: 'TaskbarHero.Altar.GuildAltarInfoData', params: ['System.Int32'] } },
+    sheetTimeoutMs: 45000,
     claimDelayMs: 60000, firstCheckMs: 30000, loadTimeoutMs: 60000, claimTimeoutMs: 90000,
     // 领不到时隔多久再试；用完就按检查间隔试
     retryMs: [5 * 60000, 15 * 60000, 60 * 60000]
 };
 var g_liteAltar = { enabled: false, intervalMs: 90 * 60000, nextCheckAt: 0, queued: false, wait: null, stones: [], failures: {},
     offsetMs: 0, count: 0, last: '', said: '', toast: '', bridge: null, toastHook: null, rewardHook: null, reward: null,
+    manual: null, amounts: null, want: [], busy: 'wait', members: '', roster: false, rosterAt: 0,
     fight: false, fights: {}, fought: 0, fightBridge: null };
 
 function liteAltarLog(text) { g_liteAltar.last = text; channelLog('公会祭坛', text); }
@@ -2416,7 +2420,7 @@ function liteAltarReport() {
         if (s.joined) parts.push(liteAltarName(s) + '：' + (ready > now ? liteAltarClock(ready) + ' 可领，' : '奖励可以领了，') +
             liteAltarClock(Math.max(now, liteAltarClaimAt(s))) + ' 自动领');
         else if (ready > now) parts.push(liteAltarName(s) + '：有 Boss，你还没打，' +
-            (liteAltarFightable(s) ? '马上自动打' : '打过才有奖励') + '，' + liteAltarClock(ready) + ' 结束');
+            (!liteAltarFightable(s) ? '打过才有奖励' : liteAltarFightRecord(s.id).hold ? '在等指定的助战' : '马上自动打') + '，' + liteAltarClock(ready) + ' 结束');
     });
     var text = parts.length ? parts.join('；') : '现在没有 Boss，也没有要领的奖励';
     if (text === g_liteAltar.said) g_liteAltar.last = text;
@@ -2443,12 +2447,17 @@ function liteAltarPass() {
     var a = g_liteAltar, now = Date.now();
     if (!a.enabled || !g_running || a.queued) return;
     var step = null;
+    if (a.manual && !a.wait) {
+        a.wait = { kind: 'sheet', at: now, ref: a.manual.ref, id: '', made: a.manual.made, before: a.manual.before };
+        a.manual = null;
+    }
     if (a.wait) step = 'poll';
     else if (now >= a.nextCheckAt) step = 'load';
     else {
         var due = liteAltarDue(), boss = liteAltarFightNext();
         if (due && now >= liteAltarClaimAt(due)) step = 'claim';
         else if (boss && now >= liteAltarFightAt(boss)) step = 'fight';
+        else if (a.fight && !a.roster && !boss && a.stones.length && now >= a.rosterAt) step = 'roster';
         else return;
         if (automationCycleBusy() || liteSynthesisBusy() || sharedGameActionWaiting()) return;
     }
@@ -2502,7 +2511,11 @@ function liteAltarWatchReward() {
             try {
                 var made = readListObjects(list, 64).map(function (x) { return { itemKey: x.add(0x10).readS32(), count: x.add(0x20).readS32() }; });
                 if (liteAltarClaiming()) g_liteAltar.reward = made;
-                else if (made.length) liteAltarSayReward('你自己领了祭坛奖励', made);
+                else if (made.length) {
+                    // 记下现在这张奖励名单：领完游戏会换一张新的，换了才是这次的
+                    g_liteAltar.manual = { ref: 'me-' + Date.now(), made: made, before: liteAltarSheetAt(liteAltarObjects()) };
+                    liteAltarSayReward('你自己领了祭坛奖励', made, g_liteAltar.manual.ref, null);
+                }
             } catch (e) {}
         } });
     } catch (e) {
@@ -2510,11 +2523,98 @@ function liteAltarWatchReward() {
         liteAltarLog('读不到领奖内容，日志里只写领没领到：' + chineseError(e));
     }
 }
-// 物品名字在外面的助手里，发过去由它写日志
-function liteAltarSayReward(text, made) {
-    g_liteAltar.last = text;
-    send({ type: 'lite_altar_reward', text: text, made: made });
+// 物品名字在外面的助手里，发过去由它写日志、记进“公会祭坛”页
+function liteAltarSend(type, body) {
+    body.type = type;
+    body.account = '';
+    try { if (/^steam:/.test(tradeShipAccountKey())) body.account = tradeShipAccountKey(); } catch (e) {}
+    send(body);
 }
+function liteAltarSayReward(text, made, ref, stone) {
+    g_liteAltar.last = text;
+    liteAltarSend('lite_altar_reward', { text: text, made: made, ref: ref, stone: stone });
+}
+
+// 领奖后游戏会自己读一张奖励名单（祭坛数据 +0x68 的 bgm）：每个人的身份和拿到的东西。
+// 身份 0 献祭的人、1 英雄帮别人打过（助战）、2 只打了 Boss。献祭的人同时帮过别人也算助战，看 +0x34
+function liteAltarSheetAt(o) { return o ? String(o.model.add(0x68).readPointer()) : ''; }
+function liteAltarSheet(m) {
+    var h = m.add(0x68).readPointer();
+    if (isBadPtr(h) || h.add(0x1c).readS32() !== 2) return null;
+    return { id: il2cppString(h.add(0x10).readPointer()), slot: h.add(0x18).readS32(), downed: h.add(0x21).readU8() !== 0,
+        rows: readListObjects(h.add(0x30).readPointer(), 500).map(function (x) {
+            return { id: il2cppString(x.add(0x10).readPointer()), name: il2cppString(x.add(0x18).readPointer()), owner: x.add(0x20).readS32() === 0,
+                me: x.add(0x24).readU8() !== 0, total: x.add(0x30).readS32(), helped: x.add(0x34).readS32() > 0,
+                made: readListObjects(x.add(0x28).readPointer(), 64).map(function (i) { return { itemKey: i.add(0x10).readS32(), count: i.add(0x14).readS32() }; }) };
+        }) };
+}
+function liteAltarAmounts(slot) {
+    var a = g_liteAltar;
+    if (!a.amounts) {
+        a.amounts = liteAltarResolve(LITE_ALTAR.amounts).info;
+        a.amounts.fn = new NativeFunction(a.amounts.ptr, 'pointer', ['int', 'pointer']);
+    }
+    var p = a.amounts.fn(slot, a.amounts.mi);
+    if (isBadPtr(p)) throw new Error('没有这一档的奖励件数');
+    return { fight: p.add(0x34).readS32(), owner: p.add(0x38).readS32(), downed: p.add(0x58).readS32(), help: p.add(0x5c).readS32() };
+}
+function liteAltarMadeKey(made) {
+    var n = {};
+    made.forEach(function (x) { n[x.itemKey] = (n[x.itemKey] || 0) + x.count; });
+    return JSON.stringify(n);
+}
+// 奖励里打 Boss 的几件、助战的几件。游戏只记总共拿到哪些，没记哪件属于哪种，所以只有件数
+function liteAltarParts(sheet, me) {
+    var n = liteAltarAmounts(sheet.slot), parts = [['打 Boss', n.fight]], sum = 0;
+    if (me.owner) parts.push(['献祭', n.owner]);
+    if (sheet.downed) parts.push(['击杀', n.downed]);
+    if (me.helped) parts.push(['助战', n.help]);
+    parts = parts.filter(function (x) { return x[1] > 0; });
+    parts.forEach(function (x) { sum += x[1]; });
+    var got = me.made.reduce(function (s, x) { return s + x.count; }, 0);
+    return sum === me.total && sum === got ? parts : [];   // 对不上就不说，免得写错
+}
+function liteAltarPollSheet(o) {
+    var a = g_liteAltar, w = a.wait, sheet = null, stone = null;
+    try {
+        sheet = o && liteAltarSheet(o.model);
+        stone = sheet && liteAltarStones(o.model).filter(function (x) { return x.id === sheet.id; })[0];
+        var me = sheet && sheet.rows.filter(function (x) { return x.me; })[0];
+        // 你自己领的不知道是哪个 Boss：名单换过、领过、东西也一样的才是
+        if (me && me.made.length && (w.id ? sheet.id === w.id : stone && stone.claimed && liteAltarSheetAt(o) !== w.before &&
+                liteAltarMadeKey(me.made) === liteAltarMadeKey(w.made))) {
+            a.wait = null;
+            liteAltarSend('lite_altar_detail', { ref: w.ref, name: w.name || (stone ? liteAltarName(stone) : '第 ' + sheet.slot + ' 格'),
+                stone: { id: sheet.id, slot: sheet.slot, owner: stone ? stone.owner : '' }, made: me.made, parts: liteAltarParts(sheet, me), helped: me.helped });
+            return liteAltarSayMembers(o);
+        }
+    } catch (e) {
+        a.wait = null;
+        return liteAltarLog('奖励明细读不出来：' + chineseError(e) + '；领奖不受影响。');
+    }
+    if (Date.now() - w.at > LITE_ALTAR.sheetTimeoutMs) a.wait = null;   // 游戏自己没读到名单，就没有明细
+}
+
+// 能选来助战的人：助战名单最全，没有就用奖励名单里的。只读游戏手上现成的，不另外去问服务器
+function liteAltarMembers(m) {
+    var h = m.add(0x48).readPointer(), id = isBadPtr(h) ? '' : il2cppString(h.add(0x10).readPointer());
+    var rows = id ? liteAltarHelpers(m, id).rows : [], full = rows.length > 0;
+    if (!full) rows = ((liteAltarSheet(m) || {}).rows || []).filter(function (x) { return !x.me; });
+    return { full: full, rows: rows.map(function (x) { return { id: x.id, name: x.name }; }).filter(function (x) { return x.id && x.name; }) };
+}
+function liteAltarSayMembers(o) {
+    try {
+        var got = liteAltarMembers(o.model), key = JSON.stringify(got);
+        if (!got.rows.length || key === g_liteAltar.members) return;
+        g_liteAltar.members = key;
+        liteAltarSend('lite_altar_members', got);
+    } catch (e) {}   // 只是名单不更新
+}
+rpc.exports.litealtarmembers = function () {
+    if (!tbhNewBuild()) return '';
+    var o = liteAltarObjects();
+    return o ? JSON.stringify(liteAltarMembers(o.model)) : '';
+};
 function liteAltarClaim(o) {
     var b = liteAltarBridge(), due = liteAltarDue();
     if (!due) return;
@@ -2542,6 +2642,7 @@ function liteAltarPoll(o) {
             a.nextCheckAt = Date.now() + a.intervalMs;
             a.stones = liteAltarStones(o.model);
             liteAltarReport();
+            liteAltarSayMembers(o);
         } else if (waited > LITE_ALTAR.loadTimeoutMs) liteAltarRetryCheck('祭坛没有读出来，10 分钟后再看', 10 * 60000);
         return;
     }
@@ -2552,9 +2653,10 @@ function liteAltarPoll(o) {
         delete a.failures[w.id];
         a.stones = liteAltarStones(o.model);
         var done = '已领取' + w.name + '的奖励' + (a.toast ? '，游戏提示：' + a.toast : '');
-        if (a.reward && a.reward.length) liteAltarSayReward(done, a.reward);
+        if (a.reward && a.reward.length) liteAltarSayReward(done, a.reward, s.id, { id: s.id, slot: s.slot, owner: s.owner });
         else liteAltarLog(done + '，没读到领到了什么。');
         a.reward = null;
+        a.wait = { kind: 'sheet', at: Date.now(), ref: s.id, id: s.id, name: w.name };
         return;
     }
     if (!s && waited >= 3000) {
@@ -2659,24 +2761,41 @@ function liteAltarHelpers(m, stoneId) {
     readListObjects(list, 500).forEach(function (x) {
         if (isBadPtr(x)) return;
         var profile = x.add(0x30).readPointer();
-        out.rows.push({ idPtr: x.add(0x10).readPointer(), name: il2cppString(x.add(0x18).readPointer()), hero: x.add(0x24).readS32(),
+        out.rows.push({ idPtr: x.add(0x10).readPointer(), id: il2cppString(x.add(0x10).readPointer()), name: il2cppString(x.add(0x18).readPointer()), hero: x.add(0x24).readS32(),
             level: x.add(0x28).readS32(), state: x.add(0x2c).readS32(),
             ready: !isBadPtr(profile) && !isBadPtr(profile.add(0x30).readPointer()) });
     });
     return out;
 }
-// 等级最高的里面挑；同等级优先和自己队里同职业的，这样换人后队伍搭配不变；还一样就随机，不总占同一个人的
-function liteAltarPickHelper(rows, party) {
-    var usable = rows.filter(function (r) { return r.state === 0 && r.ready && r.idPtr && r.hero > 0; });
+function liteAltarUsable(r) { return !!r && r.state === 0 && r.ready && !!r.idPtr && r.hero > 0; }
+// 指定的人在名单里的那一行；编号不会变，没有编号（自己填的名字）才按名字找
+function liteAltarWanted(rows, p) {
+    return rows.filter(function (r) { return p.id ? r.id === p.id : r.name === p.name; })[0] || null;
+}
+// 指定的都用不了时能不能带别人
+function liteAltarOthersAllowed(left) {
+    var a = g_liteAltar;
+    return !a.want.length || a.busy === 'random' || (a.busy === 'wait' && left <= LITE_ALTAR_FIGHT.soloLeftMs);
+}
+// 顶替自己队里同职业的那位；没有同职业：有空位放空位，没有就换最后一位
+function liteAltarPlace(row, party) {
+    var at = party.indexOf(row.hero);
+    if (at < 0) at = party.indexOf(-1);
+    return { row: row, index: at >= 0 ? at : party.length - 1 };
+}
+// 指定了人就按顺序找第一个能用的。没指定、或允许带别人：等级最高的里面挑，
+// 同等级优先和自己队里同职业的，这样换人后队伍搭配不变；还一样就随机，不总占同一个人的
+function liteAltarPickHelper(rows, party, left) {
+    var mine = g_liteAltar.want.map(function (p) { return liteAltarWanted(rows, p); }).filter(liteAltarUsable)[0];
+    if (mine) return liteAltarPlace(mine, party);
+    if (!liteAltarOthersAllowed(left)) return null;
+    var usable = rows.filter(liteAltarUsable);
     if (!usable.length) return null;
     var top = Math.max.apply(null, usable.map(function (r) { return r.level; }));
     var best = usable.filter(function (r) { return r.level === top; });
     var same = best.filter(function (r) { return party.indexOf(r.hero) >= 0; });
     if (same.length) best = same;
-    var pick = best[Math.floor(Math.random() * best.length)], at = party.indexOf(pick.hero);
-    // 没有同职业：有空位放空位，没有就换最后一位
-    if (at < 0) at = party.indexOf(-1);
-    return { row: pick, index: at >= 0 ? at : party.length - 1 };
+    return liteAltarPlace(best[Math.floor(Math.random() * best.length)], party);
 }
 
 function liteAltarFightRecord(id) { return g_liteAltar.fights[id] || (g_liteAltar.fights[id] = { tries: 0, nextAt: 0, over: false }); }
@@ -2731,8 +2850,11 @@ function liteAltarFightStart(o) {
     var b = liteAltarFightBridge();
     a.wait = w;
     w.helper = !!b.allowHelper.fn(s.slot, b.allowHelper.mi);
-    liteAltarLog(w.name + '：有 Boss 没打，' + (w.helper ? '先找助战。' : '这一档不能带助战，自己打。'));
-    w.began = true;
+    // 在等指定的助战时每次都要重新看名单，不重复写日志
+    if (!w.helper || !liteAltarFightRecord(s.id).hold) {
+        liteAltarLog(w.name + '：有 Boss 没打，' + (w.helper ? '先找助战。' : '这一档不能带助战，自己打。'));
+        w.began = true;
+    }
     if (!w.helper) return liteAltarStep(w, 'enter');
     if (liteAltarGuildReady()) return liteAltarFightList(o, w);
     liteAltarStep(w, 'guild');
@@ -2743,6 +2865,37 @@ function liteAltarFightList(o, w) {
     liteAltarStep(w, 'help');
     b.helpList.fn(o.presenter, w.slot, b.helpList.mi);
 }
+// 没有 Boss 要打时也读一次助战名单，界面上才有人可选（游戏重启后要有人去读才有）。
+// 用的是打过的 Boss，只看名单不占用谁；读不出来等下次检查再试
+function liteAltarRoster(o) {
+    var a = g_liteAltar, b = liteAltarFightBridge();
+    a.rosterAt = Date.now() + a.intervalMs;
+    var s = a.stones.filter(function (x) { return b.allowHelper.fn(x.slot, b.allowHelper.mi); })[0];
+    if (!s) return;
+    a.wait = { kind: 'roster', at: Date.now(), id: s.id, slot: s.slot, asked: false };
+    if (!liteAltarGuildReady()) liteAltarGuildLoad();
+}
+function liteAltarPollRoster(o) {
+    var a = g_liteAltar, w = a.wait, waited = Date.now() - w.at;
+    try {
+        if (!w.asked) {
+            if (o && liteAltarGuildReady()) {
+                var b = liteAltarFightBridge();
+                w.asked = true;
+                w.at = Date.now();
+                b.helpList.fn(o.presenter, w.slot, b.helpList.mi);
+            } else if (waited > LITE_ALTAR_FIGHT.guildTimeoutMs) a.wait = null;
+            return;
+        }
+        if (waited < 1000) return;
+        if (o && liteAltarHelpers(o.model, w.id).status === 2) {
+            a.wait = null;
+            a.roster = true;
+            return liteAltarSayMembers(o);
+        }
+    } catch (e) { a.wait = null; return; }   // 只是没人可选，可以自己填名字
+    if (waited > LITE_ALTAR_FIGHT.listTimeoutMs) a.wait = null;
+}
 function liteAltarFightGuild(o, w, waited, left) {
     if (liteAltarGuildReady()) return liteAltarFightList(o, w);
     if (waited > LITE_ALTAR_FIGHT.guildTimeoutMs) liteAltarFightNoHelper(w, '公会信息没读出来', left, LITE_ALTAR_FIGHT.retryMs);
@@ -2752,12 +2905,34 @@ function liteAltarFightHelp(o, w, waited, left) {
     if (waited < 1000) return;
     var list = liteAltarHelpers(o.model, w.id), failed = list.status === 3 || waited > LITE_ALTAR_FIGHT.listTimeoutMs;
     if (list.status !== 2 && !failed) return;
-    if (list.status === 2 && liteAltarPickHelper(list.rows, [])) return liteAltarStep(w, 'enter');
+    if (list.status === 2) { g_liteAltar.roster = true; liteAltarSayMembers(o); }
+    if (list.status === 2 && liteAltarPickHelper(list.rows, [], left)) return liteAltarStep(w, 'enter');
+    if (list.status === 2 && !liteAltarOthersAllowed(left)) return liteAltarFightHold(w, list.rows, left);
     if (list.status === 2) liteAltarFightNoHelper(w, '公会里暂时没有能用的助战', left, g_liteAltar.intervalMs);
     else liteAltarFightNoHelper(w, '助战名单没读出来', left, LITE_ALTAR_FIGHT.retryMs);
 }
+// 指定的助战都用不了，先不打。状态 1 是正被人占着（10 分钟左右会放出来），2 是已经帮别人打过这个 Boss（不会再空出来）
+function liteAltarFightHold(w, rows, left) {
+    var a = g_liteAltar, r = liteAltarFightRecord(w.id), F = LITE_ALTAR_FIGHT, never = a.busy === 'skip', spare = left - F.soloLeftMs;
+    var states = a.want.map(function (p) { var x = liteAltarWanted(rows, p); return !x ? -1 : x.state === 0 ? 0 : x.state; });
+    var why = a.want.map(function (p, i) {
+        return p.name + (states[i] === 2 ? ' 已经帮别人打过这个 Boss' : states[i] === 1 ? ' 正被别人占着' : states[i] < 0 ? ' 不在助战名单里' : ' 的英雄数据没读到');
+    }).join('，');
+    var used = states.every(function (x) { return x === 2; }), ms = states.indexOf(1) >= 0 ? F.retryMs : a.intervalMs;
+    r.hold = true;
+    r.over = never && used;
+    if (!never) ms = used ? spare : Math.min(spare, ms);
+    r.nextAt = Date.now() + Math.max(60000, ms);
+    a.wait = null;
+    var text = w.name + '：指定的助战用不了（' + why + '），' + (r.over ? '按设置不打这个 Boss。' : never ? '先不打，等能用了再打。' :
+        '先不打，等到 ' + liteAltarClock(Date.now() + spare) + ' 还不行就带别人打。');
+    // 等的截止时间会差几秒，只比原因
+    if (r.why === why + r.over) a.last = text;
+    else { r.why = why + r.over; liteAltarLog(text); }
+}
 // 没助战可带：时间还多就等下一轮，快结束了就自己打
 function liteAltarFightNoHelper(w, why, left, retryMs) {
+    if (g_liteAltar.want.length && g_liteAltar.busy === 'skip') return liteAltarFightLater(w, why, retryMs);
     var spare = left - LITE_ALTAR_FIGHT.soloLeftMs;
     if (spare > 0) return liteAltarFightLater(w, why, Math.max(60000, Math.min(spare, retryMs)));
     w.helper = false;
@@ -2783,8 +2958,9 @@ function liteAltarFightEnter(o, w, waited, s) {
     var party = liteAltarParty(), pick = null;
     w.origin = liteAltarStage();
     if (w.helper) {
-        pick = liteAltarPickHelper(liteAltarHelpers(o.model, w.id).rows, party.keys);
+        pick = liteAltarPickHelper(liteAltarHelpers(o.model, w.id).rows, party.keys, s.readyAt - g_liteAltar.offsetMs - Date.now());
         if (!pick) return liteAltarFightLater(w, '助战刚刚被别人用了', 60000);
+        w.who = pick.row.name;
         w.with = '带 ' + pick.row.name + ' 的助战（' + pick.row.level + ' 级，站第 ' + (pick.index + 1) + ' 位）';
     } else w.with = '没带助战';
     liteAltarFightRecord(w.id).tries++;
@@ -2854,6 +3030,7 @@ function liteAltarFightPoll(o, w) {
             liteAltarFightRecord(w.id).over = true;
             a.stones = liteAltarStones(o.model);
             var ready = s.readyAt - a.offsetMs;
+            liteAltarSend('lite_altar_fight', { ref: s.id, stone: { id: s.id, slot: s.slot, owner: s.owner }, helper: w.who || '', readyAt: ready });
             liteAltarLog('打完了' + w.name + '的 Boss，' + w.with + (s.damage > 0 ? '，伤害 ' + s.damage : '') +
                 (a.toast ? '，游戏提示：' + a.toast : '') + '；奖励 ' + liteAltarClock(ready) + ' 可领，' + liteAltarClock(liteAltarClaimAt(s)) + ' 自动领。');
             return liteAltarStep(w, 'back');
@@ -2891,6 +3068,8 @@ function liteProcessAltar(item) {
     try {
         if (!g_running || !a.enabled) return;
         var o = liteAltarObjects();
+        if (item.step === 'poll' && a.wait && a.wait.kind === 'sheet') return liteAltarPollSheet(o);
+        if (item.step === 'poll' && a.wait && a.wait.kind === 'roster') return liteAltarPollRoster(o);
         // 进场、换关时界面对象可能暂时没有，打 Boss 的流程自己处理
         if (item.step === 'poll' && liteAltarFightWait()) return liteAltarFightPoll(o, a.wait);
         if (!o) {
@@ -2900,10 +3079,12 @@ function liteProcessAltar(item) {
         if (item.step === 'poll') { if (a.wait) liteAltarPoll(o); }
         else if (item.step === 'load') liteAltarLoad(o);
         else if (item.step === 'fight') liteAltarFightStart(o);
+        else if (item.step === 'roster') liteAltarRoster(o);
         else liteAltarClaim(o);
     } catch (e) {
         if (liteAltarClaiming()) liteAltarClaimFailed(a.wait, chineseError(e));
         else if (liteAltarFightWait()) liteAltarFightLater(a.wait, '自动打 Boss 出错：' + chineseError(e), 60 * 60000);
+        else if (item.step === 'roster') a.wait = null;
         else if (item.step === 'fight') { a.fight = false; liteAltarLog('自动打 Boss 用不了，先关掉：' + chineseError(e) + '；领奖照常。'); }
         else liteAltarRetryCheck('检查祭坛出错：' + chineseError(e) + '；1 小时后再看', 60 * 60000);
     }
@@ -2938,6 +3119,12 @@ startLoop = function (configJson) {
     a.failures = {};
     a.fight = a.enabled && cfg.liteAltarFight === true;
     a.fights = {};
+    a.want = Array.isArray(cfg.liteAltarHelpers) ? cfg.liteAltarHelpers : [];
+    a.busy = cfg.liteAltarHelperBusy || 'wait';
+    a.manual = null;
+    a.members = '';
+    a.roster = false;
+    a.rosterAt = 0;
     a.last = '';
     a.said = '';
     a.nextCheckAt = Date.now() + LITE_ALTAR.firstCheckMs;
@@ -4367,6 +4554,13 @@ def patch(src):
     rep("(g_sameLevelSynthesis && Number(selected.level || 0) !== Number(batch.level || 0))", "(g_sameLevelSynthesis && !liteSameLevel(selected.level, batch))")
     # 合成等确认超时，原版把队列里别的任务也一起丢掉，它们的“已排队”标记就放不下来；只丢合成自己的
     rep("            return item.action === 'boxOpen' || item.action === 'bossStageEnter';", "            return item.action !== 'synthesisBatch' && item.action !== 'synthesisCleanup';")
+    # 材料箱的“位置”是物品编号，不是第几格。原版按第几格去取，材料箱里的一直被当成“为空”，从来没腐蚀成过
+    rep("                out.push({ slotType: 6, source: '材料仓库', index: source.index | 0 });",
+        "                out.push({ slotType: 6, source: '材料仓库', index: Number(item.itemKey) || 0 });")
+    rep("            observed.push(source.source + '第' + source.index + '格为空');",
+        "            observed.push(source.slotType === 6 ? '材料箱里没找到' : source.source + '第' + source.index + '格为空');")
+    rep("            observed.push(source.source + '第' + source.index + '格现为唯一编号' + (runtimeUid || '未知'));",
+        "            observed.push((source.slotType === 6 ? '材料箱里的' : source.source + '第' + source.index + '格') + '现为唯一编号' + (runtimeUid || '未知'));")
     # 放不进魔方要说出来
     rep("if (!verified.ok) { rejectCorrosionUid(row.uid, verified.reason); return; }",
         "if (!verified.ok) { liteCorrosionRefused(row, verified.reason); return; }")

@@ -21,7 +21,7 @@ function world(cfg, opts) {
         guild: 'g1', objects: true, other: false, autoLoad: true, newBuild: true, skew: 0, toast: null }, opts);
     class D extends Date { constructor(...a) { a.length ? super(...a) : super(w.now); } static now() { return w.now; } }
     const c = vm.createContext({ liteLoadoutWear: () => { w.wears = (w.wears || 0) + 1; },
-        w, Date: D, g_running: true, g_queue: [], channelLog: (k, s) => w.logs.push(s), chineseError: e => e.message,
+        rpc: { exports: {} }, w, Date: D, g_running: true, g_queue: [], channelLog: (k, s) => w.logs.push(s), chineseError: e => e.message,
         tbhNewBuild: () => w.newBuild, ensureUpdateHook: () => true, automationCycleBusy: () => w.other, liteSynthesisBusy: () => false,
         sharedGameActionWaiting: () => false, runAutomationCyclePass: () => { w.passes++; return 15000; }, startLoop: () => 'ok', il2cppString: p => p || '',
         enqueueBoxOpen: () => 'queued', bossReturnActionBusy: () => w.settling, Memory: { alloc: () => ({ writeS32() {} }) }, ptr: x => x,
@@ -44,6 +44,10 @@ function world(cfg, opts) {
         load: m((p, g) => { w.loads++; assert.equal(g, 'g1'); if (w.autoLoad) w.loadedAt = w.now + w.skew; }),
         claim: m((p, slot, id) => { w.claims.push([slot, id, w.now]); if (w.onClaim) w.onClaim(); }) });
     c.liteAltarHelpers = (m, id) => ({ status: w.helpStatus, rows: id === w.helpFor ? w.helpers : [] });
+    c.liteAltarSheet = () => w.sheet || null;
+    c.liteAltarSheetAt = () => String(w.sheetAt || 0);
+    c.liteAltarAmounts = slot => ({ fight: 1, owner: 1, downed: slot === 3 ? 1 : 0, help: slot === 3 ? 0 : 1 });
+    c.liteAltarMembers = () => ({ full: true, rows: w.members || [] });
     c.liteAltarGuildReady = () => w.guildReady;
     c.liteAltarGuildLoad = () => { w.guildLoads++; if (w.guildAnswers) w.guildReady = true; return true; };
     c.liteAltarParty = () => ({ array: w.party.slice(), keys: w.party });
@@ -207,6 +211,7 @@ test('开关关着：只提醒，不打', () => {
 test('挑助战：跳过已助战、被占用、没有英雄数据的；等级高的优先，同等级优先同职业', () => {
     const c = world(FIGHT).c, pick = (rows, party) => { const p = c.liteAltarPickHelper(rows, party); return p && [p.row.name, p.index]; };
     const party = [601, 401, 201];
+    c.g_liteAltar.want = [];
     assert.equal(pick([helper({ state: 1 }), helper({ state: 2 }), helper({ ready: false })], party), null);
     assert.deepEqual(pick([helper({ name: '低', level: 90, hero: 601 }), helper({ name: '高', hero: 101 })], party), ['高', 2]);
     for (let i = 0; i < 30; i++)
@@ -358,7 +363,8 @@ test('领到了什么：回包里的物品发给助手写日志，只说一次',
     w.onClaim = () => { w.grant([[134001, 1], [160205, 2]]); w.stones[0].claimed = true; };
     w.run(3 * HOUR);
     assert.equal(w.hooks, 1);
-    assert.deepEqual(JSON.parse(JSON.stringify(w.sent)), [{ type: 'lite_altar_reward', text: '已领取第 1 格（甲 献祭）的奖励', made: [{ itemKey: 134001, count: 1 }, { itemKey: 160205, count: 2 }] }]);
+    assert.deepEqual(JSON.parse(JSON.stringify(w.sent)), [{ type: 'lite_altar_reward', account: '', text: '已领取第 1 格（甲 献祭）的奖励', made: [{ itemKey: 134001, count: 1 }, { itemKey: 160205, count: 2 }],
+        ref: 's1', stone: { id: 's1', slot: 1, owner: '甲' } }]);
     assert.ok(!w.logs.some(s => /已领取/.test(s)));
     assert.equal(w.c.g_liteAltar.count, 1);
 });
@@ -381,4 +387,138 @@ test('读领奖内容的入口对不上：说一次，领奖照常', () => {
     assert.equal(w.claims.length, 1);
     assert.equal(w.logs.filter(s => /读不到领奖内容/.test(s)).length, 1);
     assert.equal(w.c.g_liteAltar.count, 1);
+});
+
+// ---- 指定助战 ----
+const PICK = (busy, ...names) => ({ ...FIGHT, liteAltarHelpers: names.map(n => ({ id: 'id-' + n, name: n })), liteAltarHelperBusy: busy });
+const who = (name, o) => helper({ id: 'id-' + name, idPtr: 'p-' + name, name, ...o });
+
+test('指定助战：按顺序带第一个能用的，等级低、不同职业也带他；改了名字照样认得', () => {
+    let w = world(PICK('wait', '丙', '丁'), { stones: [fresh()], helpers: [who('乙'), who('丁', { level: 90 }), who('丙', { level: 80, hero: 501, name: '丙改名' })] });
+    w.run(5 * MIN);
+    assert.deepEqual([w.challenges[0].helper, w.challenges[0].index], ['p-丙', 2]);
+    w = world(PICK('wait', '丙', '丁'), { stones: [fresh()], helpers: [who('乙'), who('丙', { state: 2 }), who('丁', { level: 90 })] });
+    w.run(5 * MIN);
+    assert.equal(w.challenges[0].helper, 'p-丁');
+    w = world({ ...PICK('wait'), liteAltarHelpers: [{ id: '', name: '丁' }] }, { stones: [fresh()], helpers: [who('乙'), who('丁', { level: 90 })] });
+    w.run(5 * MIN);
+    assert.equal(w.challenges[0].helper, 'p-丁');   // 自己填的名字
+});
+
+test('指定的都用不了，选“带别人”：马上带别人打', () => {
+    const w = world(PICK('random', '丙'), { stones: [fresh()], helpers: [who('乙'), who('丙', { state: 2 })] });
+    w.run(5 * MIN);
+    assert.equal(w.challenges[0].helper, 'p-乙');
+});
+
+test('选“先等”：不打、日志只说一次；空出来就带他', () => {
+    const w = world(PICK('wait', '丙'), { stones: [fresh()], helpers: [who('乙'), who('丙', { state: 1 })] });
+    w.run(65 * MIN);
+    assert.equal(w.challenges.length, 0);
+    assert.ok(w.helpLoads >= 5 && w.helpLoads <= 8, String(w.helpLoads));   // 被占着的 10 分钟看一次
+    assert.equal(w.logs.filter(s => /指定的助战用不了（丙 正被别人占着），先不打，等到 20:00 还不行就带别人打/.test(s)).length, 1, w.logs.join('\n'));
+    assert.equal(w.logs.filter(s => /先找助战/.test(s)).length, 1);
+    w.helpers = [who('乙'), who('丙')];
+    w.run(12 * MIN);
+    assert.equal(w.challenges[0].helper, 'p-丙');
+});
+
+test('选“先等”：剩 2 小时还不行就带别人；没有别人就自己打', () => {
+    for (const [others, want] of [[[who('乙')], 'p-乙'], [[], 0]]) {
+        const w = world(PICK('wait', '丙'), { stones: [fresh()], helpers: [who('丙', { state: 2 }), ...others] });
+        w.run(5.9 * HOUR);
+        assert.equal(w.challenges.length, 0);
+        assert.equal(w.helpLoads, 1);   // 已经用掉的不会再空出来，不反复去问
+        assert.ok(w.logs.filter(s => /你还没打/.test(s)).slice(1).every(s => /在等指定的助战/.test(s)));
+        w.run(0.3 * HOUR);
+        assert.equal(w.challenges.length, 1, w.logs.join('\n'));
+        assert.equal(w.challenges[0].helper, want);
+    }
+});
+
+test('选“不打”：用掉了就不打这个 Boss；只是被占着会接着等，到结束也不带别人', () => {
+    let w = world(PICK('skip', '丙'), { stones: [fresh()], helpers: [who('乙'), who('丙', { state: 2 })] });
+    w.run(9 * HOUR);
+    assert.equal(w.challenges.length, 0);
+    assert.equal(w.helpLoads, 1);
+    assert.ok(w.logs.some(s => /丙 已经帮别人打过这个 Boss），按设置不打这个 Boss/.test(s)));
+    w = world(PICK('skip', '丙'), { stones: [fresh()], helpers: [who('乙'), who('丙', { state: 1 })] });
+    w.run(9 * HOUR);
+    assert.equal(w.challenges.length, 0);
+    assert.ok(w.helpLoads > 20);
+    w = world(PICK('skip', '丙'), { stones: [fresh()], helpers: [who('丙')], helpStatus: 3 });
+    w.run(9 * HOUR);
+    assert.equal(w.challenges.length, 0);   // 名单读不出来也不自己打
+});
+
+// ---- 奖励明细 ----
+const sheetOf = (id, made, o) => ({ id, slot: 1, downed: false, rows: [{ id: 'x', name: '别人', me: false, made: [], total: 1 },
+    { id: 'me', name: '我', me: true, owner: false, helped: true, total: 2, made: made.map(([itemKey, count]) => ({ itemKey, count })), ...o }] });
+
+test('领完再读奖励名单：说清打 Boss 几件、助战几件；等的时候别的活照做', () => {
+    const w = world(null, { stones: [stone({ readyAt: T0 - HOUR })] });
+    w.onClaim = () => { w.grant([[160206, 1], [161104, 1]]); w.stones[0].claimed = true; };
+    w.run(35000);
+    assert.equal(w.claims.length, 1);
+    w.run(10000);
+    assert.equal(w.c.g_liteAltar.wait.kind, 'sheet');
+    assert.equal(w.c.automationCycleBusy(), false);
+    w.sheet = sheetOf('s0', [[1, 1]]);   // 上一个 Boss 的，不算
+    w.run(5000);
+    assert.equal(w.sent.length, 1);
+    w.sheet = sheetOf('s1', [[160206, 1], [161104, 1]]);
+    w.run(5000);
+    const d = JSON.parse(JSON.stringify(w.sent[1]));
+    assert.deepEqual([d.type, d.ref, d.stone.id, d.parts, d.helped], ['lite_altar_detail', 's1', 's1', [['打 Boss', 1], ['助战', 1]], true]);
+    assert.equal(w.c.g_liteAltar.wait, null);
+});
+
+test('名单一直读不到：等 45 秒就算了；件数对不上不乱说', () => {
+    let w = world(null, { stones: [stone({ readyAt: T0 - HOUR })] });
+    w.onClaim = () => { w.stones[0].claimed = true; };
+    w.run(3 * MIN);
+    assert.equal(w.c.g_liteAltar.wait, null);
+    assert.equal(w.sent.length, 0);
+    w = world(null, { stones: [stone({ readyAt: T0 - HOUR })], sheet: sheetOf('s1', [[160206, 1]]) });
+    w.onClaim = () => { w.stones[0].claimed = true; };
+    w.run(3 * MIN);
+    assert.deepEqual([...w.sent[0].parts], []);
+    assert.equal(w.sent[0].made.length, 1);
+});
+
+test('你自己领的：等游戏换了新名单、东西一样，才认是哪个 Boss', () => {
+    const w = world(null, { stones: [stone({ readyAt: T0 - HOUR, claimed: true })], sheet: sheetOf('s1', [[160205, 1]]), sheetAt: 1 });
+    w.run(MIN);
+    w.grant([[160205, 1]]);
+    w.run(10000);
+    assert.equal(w.sent.length, 1);
+    w.sheetAt = 2;
+    w.run(5000);
+    assert.equal(w.sent[1].ref, w.sent[0].ref);
+    assert.equal(w.sent[1].stone.owner, '甲');
+});
+
+test('打完发一条战绩；成员名单有变化才发', () => {
+    const w = world(FIGHT, { stones: [fresh()], helpers: [helper()], members: [{ id: 'a', name: '乙' }] });
+    w.run(3 * HOUR);
+    const f = w.sent.filter(x => x.type === 'lite_altar_fight');
+    assert.equal(f.length, 1);
+    assert.deepEqual([f[0].helper, f[0].stone.id, f[0].readyAt], ['乙', 's1', T0 + 8 * HOUR]);
+    assert.equal(w.sent.filter(x => x.type === 'lite_altar_members').length, 1);
+});
+
+test('没有 Boss 要打：也读一次助战名单给界面选；读不出来下次检查再试，不耽误别的活', () => {
+    let w = world(FIGHT, { stones: [stone()], members: [{ id: 'a', name: '乙' }], guildReady: false });
+    w.run(33000);
+    assert.equal(w.c.automationCycleBusy(), false);
+    w.run(5 * HOUR);
+    assert.deepEqual([w.guildLoads, w.helpLoads, w.challenges.length], [1, 1, 0]);
+    assert.equal(w.sent.filter(x => x.type === 'lite_altar_members').length, 1);
+    w = world(FIGHT, { stones: [stone()], helpStatus: 3 });
+    w.run(4 * HOUR);
+    assert.ok(w.helpLoads >= 2 && w.helpLoads <= 3, String(w.helpLoads));
+    assert.equal(w.c.g_liteAltar.wait, null);
+    w = world(FIGHT, { stones: [stone({ slot: 3 })], allow: 0 });
+    w.run(4 * HOUR);
+    assert.equal(w.helpLoads, 0);
 });

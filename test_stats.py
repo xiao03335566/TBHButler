@@ -89,7 +89,7 @@ def test_altar_reward_is_named_in_log(history):
     """领到的东西要写名字和品质，不认识的写编号。"""
     logs = []
     inst = tbh_butler.Instance.__new__(tbh_butler.Instance)
-    inst.pid, inst.log, inst.history = 7, logs.append, history
+    inst.pid, inst.log, inst.history , inst.altar_refs = 7, logs.append, history, set()
     inst._on_message({'type': 'send', 'payload': {'type': 'lite_altar_reward', 'text': '已领取第 1 格（甲 献祭）的奖励', 'made': [
         {'itemKey': 134001, 'count': 1}, {'itemKey': 160205, 'count': 2}, {'itemKey': 999999, 'count': 1}]}}, None)
     assert logs == ['[7] [公会祭坛] 已领取第 1 格（甲 献祭）的奖励，领到：不朽铭文卷轴（不朽）、公会纪念币（不朽） ×2、物品 999999。']
@@ -142,3 +142,69 @@ def test_boss_setting_reaches_script(cfg, want):
     out = tbh_butler.runtime_config({**tbh_butler.DEFAULTS, **cfg})
     assert (out['liteBoss'], out['liteBossTargets'], out['liteBossKeep']) == want
     assert out['autoBoss'] is False
+
+
+STONE = {'id': 's1', 'slot': 2, 'owner': '乙'}
+
+
+def test_guild_record_one_row_per_boss(history):
+    history.record_guild('fight', {'account': 'steam:1', 'ref': 's1', 'stone': STONE, 'helper': '丙', 'readyAt': 5000}, at=1000)
+    history.record_guild('reward', {'account': 'steam:1', 'ref': 's1', 'stone': STONE, 'made': [{'itemKey': 191101, 'count': 2}]}, at=6000)
+    history.record_guild('detail', {'account': 'steam:1', 'ref': 's1', 'stone': STONE, 'made': [{'itemKey': 191101, 'count': 2}],
+                                    'parts': [['打 Boss', 1], ['助战', 1]]}, at=6010)
+    history.record_guild('fight', {'account': 'steam:2', 'ref': 's1', 'stone': STONE, 'helper': ''}, at=2000)   # 另一个号打同一个 Boss
+    b, a = history.guild_rows()   # 新的在前
+    assert (a['fought'], a['helper'], a['claimed'], a['parts']) == (1000, '丙', 6000, [['打 Boss', 1], ['助战', 1]])
+    assert a['items'] == [{'itemId': 191101, 'name': '灵魂石碎片', 'count': 2}]
+    assert (b['fought'], b['helper'], b['claimed'], b['items']) == (2000, '', None, None)
+    assert tbh_butler.altar_boss_text(a['stone']) == '第 2 格（乙 献祭）'
+    assert tbh_butler.altar_parts_text(a['parts']) == '打 Boss 1 件、助战 1 件'
+
+
+def test_guild_own_claim_joins_its_boss_later(history):
+    history.record_guild('fight', {'ref': 's1', 'stone': STONE, 'helper': '丙'}, at=1000)
+    history.record_guild('reward', {'ref': 'me-1', 'made': [{'itemKey': 191101, 'count': 1}]}, at=6000)
+    assert len(history.guild_rows()) == 2
+    history.record_guild('detail', {'ref': 'me-1', 'stone': STONE, 'made': [{'itemKey': 191101, 'count': 1}]}, at=6010)
+    row, = history.guild_rows()
+    assert (row['fought'], row['claimed']) == (1000, 6000)
+
+
+def test_no_guild_record_yet(history):
+    assert history.guild_rows() == []
+
+
+@pytest.mark.parametrize('mode,want', [('wait', 'wait'), ('skip', 'skip'), ('random', 'random'), ('乱写', 'wait'), (None, 'wait')])
+def test_helper_setting_reaches_script(mode, want):
+    cfg = dict(tbh_butler.DEFAULTS, guildAltarHelpers=[{'id': 'x', 'name': '丙'}, {'name': '甲'}], guildAltarHelperBusy=mode)
+    out = tbh_butler.runtime_config(cfg)
+    assert out['liteAltarHelperBusy'] == want
+    assert out['liteAltarHelpers'] == [{'id': 'x', 'name': '丙'}, {'id': '', 'name': '甲'}]
+
+
+def test_member_list_replace_or_add():
+    old = [{'id': 'a', 'name': '甲'}, {'id': 'b', 'name': '乙'}]
+    new = [{'id': 'b', 'name': '乙改名'}]
+    assert tbh_butler.merge_members(old, {'full': True, 'rows': new}) == new
+    assert tbh_butler.merge_members(old, {'full': False, 'rows': new}) == [old[0], new[0]]
+
+
+def altar_said(history, *payloads):
+    said = []
+    inst = tbh_butler.Instance.__new__(tbh_butler.Instance)
+    inst.pid, inst.log, inst.history, inst.members, inst.altar_refs = 1, said.append, history, None, set()
+    for p in payloads:
+        inst._on_message({'type': 'send', 'payload': p}, None)
+    return said
+
+
+def test_altar_log_says_boss_and_helper_reward(history):
+    made = [{'itemKey': 191101, 'count': 2}]
+    reward = {'type': 'lite_altar_reward', 'ref': 's1', 'stone': STONE, 'text': '已领取第 2 格（乙 献祭）的奖励', 'made': made}
+    detail = {'type': 'lite_altar_detail', 'ref': 's1', 'stone': STONE, 'name': '第 2 格（乙 献祭）', 'made': made,
+              'parts': [['打 Boss', 1], ['助战', 1]], 'helped': True}
+    said = altar_said(history, reward, detail)
+    assert said[1] == '[1] [公会祭坛] 第 2 格（乙 献祭）的奖励，其中打 Boss 1 件、助战 1 件。'
+    alone = altar_said(history, dict(detail, parts=[['打 Boss', 1]], helped=False))
+    assert '领到：灵魂石碎片' in alone[0] and '没有助战奖励' in alone[0]
+    assert len(history.guild_rows()) == 1

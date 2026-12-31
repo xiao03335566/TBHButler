@@ -20,7 +20,7 @@ import steam_cloud
 import tray
 
 APP_NAME = 'TBH小管家'
-VERSION = '1.0.34'
+VERSION = '1.0.36'
 CREDIT = '基于 buguniaoOVO/TBHHelper（TBH助手，by 阿丸AWan）二次开发'
 GAME_EXE = 'taskbarhero.exe'
 STEAM_APP_ID = '3678970'  # TaskbarHero 的 Steam 编号
@@ -35,6 +35,7 @@ LOG_PATH = os.path.join(APP_DIR, 'tbh_butler.log')
 HISTORY_NAME = 'auto_synthesis_history.jsonl'
 RARE_NAME = 'auto_synthesis_rare_drops.jsonl'
 CRAFTED_NAME = 'tbh_butler_crafted.jsonl'
+GUILD_NAME = 'tbh_butler_guild.jsonl'
 
 GRADES = ['普通', '罕见', '稀有', '传奇', '不朽', '至宝', '超凡', '天界', '神圣', '宇宙']
 RARE_GRADES = {'超凡', '天界', '神圣', '宇宙'}
@@ -46,6 +47,8 @@ SYNTH_LEVEL_MODES = [
      '不到 5 件就不混，混了也不会更容易出。80 级自己够 9 件就单独合，约 30% 出 90 级。'),
     ('不限等级', False, True, '只看类别和品级，不管等级，凑够 9 件就试着合。等级差太多的，游戏不收，会跳过。')]
 CATEGORIES = [('equipment', '装备'), ('accessory', '首饰'), ('material', '材料'), ('relic', '圣物')]
+# 指定的公会助战都用不了时怎么办
+HELPER_BUSY_MODES = [('wait', '先不打，剩 2 小时还不行再带别人'), ('skip', '不打，绝不带别人'), ('random', '马上带别人（等级高的优先）')]
 PLAGUE_DIFFICULTIES = ['噩梦', '地狱', '折磨']  # 对应游戏里的 1/2/3
 STAGE_DIFFICULTIES = ['普通', '噩梦', '地狱', '折磨']  # 对应游戏里的 0/1/2/3
 
@@ -85,6 +88,9 @@ DEFAULTS = {
     'guildAltar': True,
     'guildAltarIntervalMinutes': 90,
     'guildAltarFight': True,
+    'guildAltarHelpers': [],        # 指定的助战，排前面的先带：[{'id': 游戏里的编号, 'name': 名字}]
+    'guildAltarHelperBusy': 'wait',
+    'guildMembers': {},             # 见过的公会成员，给下拉框用：{账号: [{'id', 'name'}]}
     # 自动打 Boss：不沿用原版的 autoBoss，免得更新后自己开始用灵魂石
     'bossFight': False,
     'bossTargets': {key: True for key, _ in BOSS_TARGETS},
@@ -254,6 +260,30 @@ def stone_material_text(own, difficulty):
     return text + '做下一个还差%s。' % '、'.join(lack)
 
 
+def helper_busy_mode(cfg):
+    mode = cfg.get('guildAltarHelperBusy')
+    return mode if mode in dict(HELPER_BUSY_MODES) else 'wait'
+
+
+def merge_members(old, got):
+    """游戏给的是完整的助战名单就整个换掉；只是奖励名单里的几个人就补进去。"""
+    if got.get('full'):
+        return list(got['rows'])
+    ids = {p['id'] for p in got['rows']}
+    return [p for p in old if p['id'] not in ids] + list(got['rows'])
+
+
+def altar_boss_text(stone):
+    """和日志里一样的叫法：第 2 格（甲 献祭）"""
+    if not stone:
+        return ''
+    return '第 %s 格' % stone.get('slot') + ('（%s 献祭）' % stone['owner'] if stone.get('owner') else '')
+
+
+def altar_parts_text(parts):
+    return '、'.join('%s %d 件' % (name, n) for name, n in parts or [])
+
+
 def loadout_text(loadouts):
     """记下的 Boss 套有什么，写在按钮旁边。"""
     parts = []
@@ -333,6 +363,8 @@ def runtime_config(cfg, trade_state=None, crafted_uids=()):
     out['liteAltar'] = bool(cfg.get('guildAltar', True))
     out['liteAltarFight'] = out['liteAltar'] and bool(cfg.get('guildAltarFight', True))
     out['liteAltarIntervalMinutes'] = max(30, min(720, int(cfg.get('guildAltarIntervalMinutes', 90))))
+    out['liteAltarHelpers'] = [{'id': str(p.get('id') or ''), 'name': str(p.get('name') or '')} for p in cfg.get('guildAltarHelpers') or []]
+    out['liteAltarHelperBusy'] = helper_busy_mode(cfg)
     # 自动打 Boss：灵魂石比要留的多就去打 3-10
     targets = cfg.get('bossTargets') or {}
     out['liteBoss'] = bool(cfg.get('bossFight'))
@@ -390,6 +422,8 @@ class History:
         self.path = find_data_file(HISTORY_NAME)
         self.rare_path = find_data_file(RARE_NAME)
         self.crafted_path = find_data_file(CRAFTED_NAME)
+        self.guild_path = find_data_file(GUILD_NAME)
+        self.guild_changed = False   # 有新记录，界面开着那页就刷新
         self.items = load_items()
         self.seen = None
 
@@ -442,6 +476,50 @@ class History:
                                        ensure_ascii=False, separators=(',', ':')) + '\n')
         except Exception as e:
             self.log('写制作记录失败：%s' % e)
+
+    def record_guild(self, kind, p, at=None):
+        """公会祭坛：fight 打完一个 Boss、reward 领到东西、detail 游戏的奖励名单（分得出几件是助战的）。"""
+        at = int(at or time.time() * 1000)
+        row = {'at': at, 'time': local_iso(at), 'kind': kind, 'account': str(p.get('account') or ''),
+               'ref': str(p.get('ref') or ''), 'stone': p.get('stone') or None}
+        if kind == 'fight':
+            row.update(helper=p.get('helper') or '', readyAt=int(p.get('readyAt') or 0))
+        else:
+            row['items'] = [{'itemId': int(x['itemKey']), 'name': self.info(x['itemKey'])[0], 'count': int(x.get('count') or 1)}
+                            for x in p.get('made') or []]
+        if kind == 'detail':
+            row['parts'] = p.get('parts') or []
+        try:
+            with self.lock, open(self.guild_path, 'a', encoding='utf-8') as f:
+                f.write(json.dumps(row, ensure_ascii=False, separators=(',', ':')) + '\n')
+            self.guild_changed = True
+        except Exception as e:
+            self.log('写公会祭坛记录失败：%s' % e)
+
+    def guild_rows(self):
+        """一个 Boss 一行，新的在前：{stone, fought, helper, readyAt, claimed, items, parts}，没有的是 None。"""
+        raw = []
+        try:
+            with self.lock, open(self.guild_path, encoding='utf-8') as f:
+                for line in f:
+                    try:
+                        raw.append(json.loads(line))
+                    except ValueError:
+                        continue
+        except OSError:
+            return []
+        # 自己点领取的，先记的时候还不知道是哪个 Boss，后来的奖励名单才说
+        known = {(r['account'], r['ref']): r['stone']['id'] for r in raw if r.get('stone')}
+        out = {}
+        for r in raw:
+            key = (r['account'], known.get((r['account'], r['ref']), r['ref']))
+            one = out.setdefault(key, dict.fromkeys(('stone', 'fought', 'helper', 'readyAt', 'claimed', 'items', 'parts')))
+            one['stone'] = r.get('stone') or one['stone']
+            if r['kind'] == 'fight':
+                one.update(fought=r['at'], helper=r['helper'], readyAt=r['readyAt'])
+            else:
+                one.update(claimed=one['claimed'] or r['at'], items=r['items'], parts=r.get('parts') or one['parts'])
+        return sorted(out.values(), key=lambda x: -(x['fought'] or x['claimed']))
 
     def crafted_uids(self, limit=2000):
         """最近做出来的物品的唯一编号（重启后还认得出哪些是自己做的）。1.0.15 以前没记编号。"""
@@ -869,12 +947,14 @@ RESTART_MAX_IN_WINDOW = 3
 
 
 class Instance:
-    def __init__(self, pid, log, js_source, history, trade_state=None, loadouts=None):
+    def __init__(self, pid, log, js_source, history, trade_state=None, loadouts=None, members=None):
         self.pid = pid
         self.log = log
         self.history = history
         self.trade_state = trade_state
         self.loadouts = loadouts
+        self.members = members
+        self.altar_refs = set()   # 已经写过日志的领奖
         self.market_key = None
         self.last_trade_text = ''
         self.session = frida.attach(pid)
@@ -947,7 +1027,25 @@ class Instance:
             self.log('[%d] [自动制作] 做出：%s' % (self.pid, self._item_text(payload.get('made')) or '（扫描里没看到新物品）'))
             return
         if kind == 'lite_altar_reward':
+            self.altar_refs.add(payload.get('ref'))
+            self.history.record_guild('reward', payload)
             self.log('[%d] [公会祭坛] %s，领到：%s。' % (self.pid, text, self._item_text(payload.get('made'))))
+            return
+        if kind == 'lite_altar_detail':
+            self.history.record_guild('detail', payload)
+            said = [] if payload.get('ref') in self.altar_refs else ['领到：%s' % self._item_text(payload.get('made'))]
+            if payload.get('parts'):
+                said.append('其中%s' % altar_parts_text(payload['parts']) +
+                            ('' if payload.get('helped') else '，没有助战奖励（这个 Boss 没人用你的英雄助战）'))
+            if said:
+                self.log('[%d] [公会祭坛] %s的奖励，%s。' % (self.pid, payload.get('name'), '；'.join(said)))
+            return
+        if kind == 'lite_altar_fight':
+            self.history.record_guild('fight', payload)
+            return
+        if kind == 'lite_altar_members':
+            if self.members:
+                self.members.put(payload)
             return
         if kind == 'auto_synthesis_log' and text and text.startswith('[自动交易船]'):
             # 交易船每轮都会报一次状态，同一句话不重复刷屏
@@ -1001,6 +1099,7 @@ class Controller(threading.Thread):
         self.trade_view_at = 0
         self.cmds = queue.Queue()
         self.loadouts = queue.Queue()   # 游戏里读到的 Boss 套，界面线程存进设置
+        self.members = queue.Queue()    # 游戏里读到的公会成员，同上
         self.instances = {}
         self.enabled = False
         self.js_source = open(JS_PATH, encoding='utf-8').read()
@@ -1086,6 +1185,15 @@ class Controller(threading.Thread):
                     said = '出错：%s' % e
                 if said:
                     self.log('[%d] [Boss换装] 没做：%s' % (pid, said))
+        elif kind == 'altarmembers':
+            for pid, inst in self.instances.items():
+                try:
+                    got = json.loads(inst.api.litealtarmembers() or '{}')
+                except Exception as e:
+                    self.log('[%d] 读取公会成员失败：%s' % (pid, e))
+                    continue
+                if got.get('rows'):
+                    self.members.put(got)
         elif kind == 'refresh_prices':
             self.market.request(force=True)
         elif kind == 'quit':
@@ -1132,7 +1240,7 @@ class Controller(threading.Thread):
             if not self.ready_to_attach(pid, now):
                 continue
             try:
-                self.instances[pid] = Instance(pid, self.log, self.js_source, self.history, self.trade_state, self.loadouts)
+                self.instances[pid] = Instance(pid, self.log, self.js_source, self.history, self.trade_state, self.loadouts, self.members)
                 self.new_pids.pop(pid, None)
                 self.log('已连接游戏进程 %d' % pid)
             except Exception as e:
@@ -1496,14 +1604,18 @@ class App(tk.Tk):
         nb.add(trade, text='交易船')
         stones = ttk.Frame(nb)
         nb.add(stones, text='灵魂石')
+        guild = ttk.Frame(nb)
+        nb.add(guild, text='公会祭坛')
         self.nb = nb
         nb.bind('<<NotebookTabChanged>>', self.on_tab)
-        self.on_show = {str(stats): self.refresh_stats, str(trade): self.refresh_trade_view, str(stones): self.refresh_stones}
+        self.on_show = {str(stats): self.refresh_stats, str(trade): self.refresh_trade_view, str(stones): self.refresh_stones,
+                        str(guild): self.refresh_guild}
         self.build_status(status, pad)
         self.build_main(main, pad)
         self.build_stats(stats, pad)
         self.build_trade(trade, pad)
         self.build_stones(stones, pad)
+        self.build_guild(guild, pad)
 
     def on_tab(self, _event=None):
         self.on_show.get(self.nb.select(), lambda: None)()
@@ -1531,10 +1643,8 @@ class App(tk.Tk):
         self.synth_hint = ttk.Label(syn, text='', foreground='#a05a00', wraplength=760)
         self.synth_hint.grid(row=3, column=0, columnspan=6, sticky='w', **pad)
 
-        row = ttk.Frame(root)
-        row.pack(fill='x')
-        dep = ttk.LabelFrame(row, text='自动存仓')
-        dep.pack(side='left', fill='both', expand=True, **pad)
+        dep = ttk.LabelFrame(root, text='自动存仓')
+        dep.pack(fill='x', **pad)
         self.check(dep, 'autoDepositUnsynthable', '启用').grid(row=0, column=0, sticky='w', **pad)
         self.check(dep, 'autoDepositAllItems', '背包全部物品都存（不勾只存不能合成的）').grid(row=0, column=1, columnspan=3, sticky='w', **pad)
         ttk.Label(dep, text='每隔（分钟）').grid(row=1, column=0, sticky='e', **pad)
@@ -1542,14 +1652,6 @@ class App(tk.Tk):
         ttk.Label(dep, text='背包满了会立即存，不等间隔。').grid(row=1, column=2, columnspan=2, sticky='w', **pad)
         self.check(dep, 'materialStashFirst', '材料先放材料箱（同游戏里材料箱页的“仓库 < 背包”，需勾“全部物品都存”）').grid(
             row=2, column=0, columnspan=4, sticky='w', **pad)
-
-        altar = ttk.LabelFrame(row, text='公会祭坛')
-        altar.pack(side='left', fill='both', **pad)
-        self.check(altar, 'guildAltar', '定时看 Boss，到领奖时间 1 分钟后自动领').grid(row=0, column=0, columnspan=3, sticky='w', **pad)
-        ttk.Label(altar, text='每隔（分钟，30–720）').grid(row=1, column=0, sticky='e', **pad)
-        self.spin(altar, 'guildAltarIntervalMinutes', 30, 720, 5).grid(row=1, column=1, sticky='w', **pad)
-        ttk.Label(altar, text='看一次').grid(row=1, column=2, sticky='w')
-        self.check(altar, 'guildAltarFight', '没打过的 Boss 自动去打，带公会助战').grid(row=2, column=0, columnspan=3, sticky='w', **pad)
 
         cor = ttk.LabelFrame(root, text='自动腐蚀')
         cor.pack(fill='x', **pad)
@@ -1777,6 +1879,135 @@ class App(tk.Tk):
                                          (230, 70, 70, 110, 90, 110, 90), 12)
         self.stone_flow_tree.pack(fill='both', expand=True, **pad)
 
+    def build_guild(self, root, pad):
+        a = ttk.LabelFrame(root, text='自动打 Boss、领奖')
+        a.pack(fill='x', **pad)
+        head = ttk.Frame(a)
+        head.grid(row=0, column=0, columnspan=2, sticky='w', **pad)
+        self.check(head, 'guildAltar', '定时看 Boss，到领奖时间 1 分钟后自动领').pack(side='left')
+        ttk.Label(head, text='每隔').pack(side='left', padx=(16, 4))
+        self.spin(head, 'guildAltarIntervalMinutes', 30, 720, 5).pack(side='left')
+        ttk.Label(head, text='分钟看一次（30–720）').pack(side='left', padx=4)
+        self.check(a, 'guildAltarFight', '没打过的 Boss 自动去打，带公会助战').grid(row=1, column=0, columnspan=2, sticky='w', **pad)
+        self.helper_list = tk.Listbox(a, height=4, width=24, exportselection=False)
+        self.helper_list.grid(row=2, column=0, rowspan=3, sticky='w', **pad)
+        self.helpers = [dict(p) for p in self.cfg['guildAltarHelpers']]
+        line = ttk.Frame(a)
+        line.grid(row=2, column=1, sticky='w', **pad)
+        ttk.Label(line, text='指定助战').pack(side='left')
+        self.member_box = ttk.Combobox(line, width=18)
+        self.member_box.pack(side='left', padx=6)
+        ttk.Button(line, text='加入', width=6, command=self.on_helper_add).pack(side='left')
+        ttk.Button(line, text='去掉', width=6, command=lambda: self.on_helper_move(None)).pack(side='left', padx=6)
+        ttk.Button(line, text='上移', width=6, command=lambda: self.on_helper_move(-1)).pack(side='left')
+        ttk.Button(line, text='下移', width=6, command=lambda: self.on_helper_move(1)).pack(side='left', padx=6)
+        self.member_note = ttk.Label(line, text='', foreground='#a05a00')
+        self.member_note.pack(side='left')
+        line = ttk.Frame(a)
+        line.grid(row=3, column=1, sticky='w', **pad)
+        ttk.Label(line, text='指定的都用不了时').pack(side='left')
+        self.busy_box = ttk.Combobox(line, values=[n for _, n in HELPER_BUSY_MODES], state='readonly', width=32)
+        self.busy_box.current([k for k, _ in HELPER_BUSY_MODES].index(helper_busy_mode(self.cfg)))
+        self.busy_box.pack(side='left', padx=6)
+        ttk.Label(a, foreground='#666', wraplength=600, text=(
+            '左边排前面的先带；一个都不指定，就带等级最高的。每个人的助战对同一个 Boss 只能用一次，被别人用掉就没了。'
+            '第 3 格游戏不许带助战，照样自己打。成员名单在点“开始”后约 1 分钟读到（祭坛里要有 Boss）。改完点“保存并应用设置”。')).grid(row=4, column=1, sticky='w', **pad)
+        self.show_helpers()
+
+        bar = ttk.Frame(root)
+        bar.pack(fill='x', **pad)
+        ttk.Button(bar, text='刷新', command=self.refresh_guild).pack(side='left')
+        self.guild_note = ttk.Label(bar, text='')
+        self.guild_note.pack(side='left', padx=10)
+        self.guild_tree = self.tree(root, ('Boss', '打的时间', '带的助战', '领奖时间', '奖励组成', '领到了什么'),
+                                    (172, 78, 72, 78, 142, 278), 12)
+        for c in ('Boss', '奖励组成', '领到了什么'):
+            self.guild_tree.column(c, anchor='w')
+        self.guild_tree.pack(fill='both', expand=True, **pad)
+        ttk.Label(root, foreground='#666', wraplength=820, text=(
+            '助战奖励：别人打这个 Boss 用了你的英雄，你就多领一件，和你带谁无关。'
+            '两种奖励从同一批东西里出，游戏只给总数，没标哪件是助战的，所以这里只能写各几件。')).pack(anchor='w', **pad)
+        ttk.Label(root, text='领到的东西合计').pack(anchor='w', **pad)
+        self.guild_item_tree = self.tree(root, ('物品', '品级', '件数', '最近一次'), (260, 90, 90, 120), 6)
+        self.guild_item_tree.pack(fill='both', expand=True, **pad)
+
+    def members(self):
+        out = {}
+        for rows in self.cfg['guildMembers'].values():
+            out.update({p['name']: p['id'] for p in rows})
+        return out
+
+    def show_helpers(self, select=None):
+        self.helper_list.delete(0, 'end')
+        for i, p in enumerate(self.helpers):
+            self.helper_list.insert('end', '%d. %s' % (i + 1, p['name']))
+        if select is not None and self.helpers:
+            self.helper_list.selection_set(max(0, min(select, len(self.helpers) - 1)))
+        self.member_box.configure(values=sorted(set(self.members()) - {p['name'] for p in self.helpers}))
+        self.member_note.configure(text='' if self.members() else '还没读到成员，先填名字也行')
+
+    def on_helper_add(self):
+        name = self.member_box.get().strip()
+        if name and name not in [p['name'] for p in self.helpers]:
+            self.helpers.append({'id': self.members().get(name, ''), 'name': name})
+        self.member_box.set('')
+        self.show_helpers(len(self.helpers) - 1)
+
+    def on_helper_move(self, step):
+        for i in self.helper_list.curselection():
+            p = self.helpers.pop(i)
+            if step is not None:
+                i = max(0, min(len(self.helpers), i + step))
+                self.helpers.insert(i, p)
+            self.show_helpers(i)
+
+    def save_members(self, got):
+        """游戏里的公会成员：下拉框用；指定过的人改了名字也跟着改，自己填名字的补上编号。"""
+        known = self.cfg['guildMembers']   # 后台线程用的是同一份
+        known[got.get('account') or ''] = merge_members(known.get(got.get('account') or '') or [], got)
+        name_of = {p['id']: p['name'] for p in got['rows']}
+        for p in self.helpers:
+            if p['id']:
+                p['name'] = name_of.get(p['id'], p['name'])
+            else:
+                p['id'] = self.members().get(p['name'], '')
+        save_config(self.cfg)
+        chosen = self.helper_list.curselection()
+        self.show_helpers(chosen[0] if chosen else None)
+
+    def refresh_guild(self):
+        self.ctl.cmds.put(('altarmembers', None))
+        self.history.guild_changed = False
+        try:
+            rows = self.history.guild_rows()
+        except Exception as e:
+            self.guild_note.configure(text='读取记录失败：%s' % e)
+            return
+        for t in (self.guild_tree, self.guild_item_tree):
+            t.delete(*t.get_children())
+        clock = lambda ms: time.strftime('%m-%d %H:%M', time.localtime(ms / 1000.0)) if ms else '-'
+        total, parts = {}, {}
+        for r in rows:
+            names = []
+            for x in r['items'] or []:
+                name, _cat, grade = self.history.info(x['itemId'])
+                names.append('%s%s%s' % (name, '（%s）' % grade if grade else '', ' ×%d' % x['count'] if x['count'] > 1 else ''))
+                one = total.setdefault(x['itemId'], [0, 0])
+                one[0] += x['count']
+                one[1] = max(one[1], r['claimed'])
+            for name, n in r['parts'] or []:
+                parts[name] = parts.get(name, 0) + n
+            got = '、'.join(names) or ('没读到' if r['claimed'] else '还没领，%s 可领' % clock(r['readyAt']) if r['readyAt'] else '还没领')
+            self.guild_tree.insert('', 'end', values=(
+                altar_boss_text(r['stone']) or '你自己领的', clock(r['fought']), '-' if r['helper'] is None else r['helper'] or '没带',
+                clock(r['claimed']), altar_parts_text(r['parts']) or '-', got))
+        for key, (n, at) in sorted(total.items(), key=lambda kv: -kv[1][0]):
+            name, _cat, grade = self.history.info(key)
+            self.guild_item_tree.insert('', 'end', values=(name, grade, n, clock(at)))
+        self.guild_note.configure(text='打了 %d 个，领了 %d 次%s　刷新于 %s' % (
+            sum(bool(r['fought']) for r in rows), sum(bool(r['claimed']) for r in rows),
+            '，分得清的：' + altar_parts_text(parts.items()) if parts else '', time.strftime('%H:%M:%S')))
+
     def on_loadout(self, step):
         self.ctl.cmds.put(('loadout', step))
 
@@ -1909,6 +2140,8 @@ class App(tk.Tk):
         cfg['craftMaxGrade'] = max(0, self.craft_grade_box.current())
         cfg['corrosionCraftedMaxGrade'] = max(0, self.crafted_grade_box.current())
         cfg['craftAbundanceDifficulty'] = max(0, self.stone_box.current())
+        cfg['guildAltarHelpers'] = [dict(p) for p in self.helpers]
+        cfg['guildAltarHelperBusy'] = HELPER_BUSY_MODES[max(0, self.busy_box.current())][0]
         cfg['tradePriceBasis'] = PRICE_BASIS[max(0, self.basis_box.current())][0]
         for key in ('autoTradeShipMinPriceCny', 'tradeMinBuyCny'):
             cfg[key] = round(max(0.0, float(cfg.get(key) or 0)), 2)
@@ -1978,7 +2211,9 @@ class App(tk.Tk):
         if cfg.get('guildAltar'):
             self.logger('公会祭坛：每 %d 分钟看一次，%s，到领奖时间 1 分钟后自动领' % (
                 runtime_config(cfg)['liteAltarIntervalMinutes'], '没打过的 Boss 自动去打，带公会助战' if cfg.get('guildAltarFight') else 'Boss 自己打'))
-
+            if cfg.get('guildAltarFight') and cfg['guildAltarHelpers']:
+                self.logger('公会祭坛：指定助战 %s；都用不了时%s' % (
+                    '、'.join(p['name'] for p in cfg['guildAltarHelpers']), dict(HELPER_BUSY_MODES)[helper_busy_mode(cfg)]))
         if cfg.get('bossFight'):
             names = [name for key, name in BOSS_TARGETS if cfg['bossTargets'][key]]
             self.logger('自动打 Boss：%s，每种留 %d 个灵魂石，多出来的去打 3-10' % (
@@ -2045,6 +2280,13 @@ class App(tk.Tk):
                 self.save_loadout(*self.ctl.loadouts.get_nowait())
         except queue.Empty:
             pass
+        try:
+            while True:
+                self.save_members(self.ctl.members.get_nowait())
+        except queue.Empty:
+            pass
+        if self.history.guild_changed and self.on_show.get(self.nb.select()) == self.refresh_guild:
+            self.refresh_guild()
         self.render_status()
         self.after(500, self.pump)
 
