@@ -4,7 +4,7 @@
 
 TaskBarHero（TBH: Task Bar Hero）的 Windows 挂机助手，自动合成、存仓、腐蚀、开箱、切地图。
 
-**[下载最新版 exe](https://github.com/xiao03335566/TBHButler/releases/latest)**（Windows 10/11 64 位，免安装）
+**下载最新版 exe：[Gitee（国内，不用代理）](https://gitee.com/whispering-stream11/tbh-little-butler/releases/latest)｜[GitHub](https://github.com/xiao03335566/TBHButler/releases/latest)**（Windows 10/11 64 位，免安装，两边是同一个文件）
 
 > **基于 [buguniaoOVO/TBHHelper](https://github.com/buguniaoOVO/TBHHelper)（TBH助手，by 阿丸AWan）v1.4.3 二次开发。**
 > 游戏内脚本的主体来自原项目；界面、防卡补丁、保护规则和测试是我写的。在这里提供打包好的 exe。
@@ -60,18 +60,18 @@ TaskBarHero（TBH: Task Bar Hero）的 Windows 挂机助手，自动合成、存
 
 ## 下载和使用
 
-1. 到 [Releases](https://github.com/xiao03335566/TBHButler/releases/latest) 下载 `TBHButler.exe`，放进一个可写的文件夹（别放 `Program Files`）。从 1.0.37 起，以后的新版可以在程序里更新，不用再来这里下载。
+1. 到 [Gitee](https://gitee.com/whispering-stream11/tbh-little-butler/releases/latest) 或 [GitHub](https://github.com/xiao03335566/TBHButler/releases/latest) 的发布页下载 `TBHButler.exe`，放进一个可写的文件夹（别放 `Program Files`）。从 1.0.37 起，以后的新版可以在程序里更新，不用再来这里下载；从 1.0.38 起先从 Gitee 下载，不行再换 GitHub。
 2. 从 Steam 打开游戏并登录角色。
 3. 关掉原版 `TBH助手.exe`，两个同时开会抢着操作。
 4. 打开小管家，检查设置后点“开始”；想停就点“停止”。
 
-设置、日志、掉落记录都保存在程序旁边。exe 没有数字签名，Windows 可能提示“未知发布者”；发布页写了 SHA-256，可以核对文件有没有被改过。只从本仓库下载。
+设置、日志、掉落记录都保存在程序旁边。exe 没有数字签名，Windows 可能提示“未知发布者”；发布页写了 SHA-256，可以核对文件有没有被改过。只从这两个发布页下载。
 
 顶部的「扫描额外随机等待」默认是 0～3 秒。每次安排常规扫描和空闲开箱检查时，各自随机多等一段时间。上限可设为 0～10 秒，设为 0 并点「保存并应用设置」即可关闭。连续开箱、忙时轮询和快速重试沿用原有间隔。
 
 想沿用原版助手的设置，把它的 `auto_synthesis_config.json` 放到小管家旁边再打开。
 
-程序会访问 `tbhindex.com`（市场价）、`open.er-api.com`（汇率）和 `github.com`（检查、下载更新），不发送账号信息。日志、`tbh_butler_config.json`、`tbh_butler_tradeship.json` 和 `tbh_butler_worn_*.json`（文件名里也有）可能带 Steam ID 和物品编号，提 issue 前请先打码。
+程序会访问 `tbhindex.com`（市场价）、`open.er-api.com`（汇率）和 `gitee.com`、`github.com`（检查、下载更新），不发送账号信息。日志、`tbh_butler_config.json`、`tbh_butler_tradeship.json` 和 `tbh_butler_worn_*.json`（文件名里也有）可能带 Steam ID 和物品编号，提 issue 前请先打码。
 
 ### 打 Boss 换装怎么用
 
@@ -105,8 +105,8 @@ TaskBarHero（TBH: Task Bar Hero）的 Windows 挂机助手，自动合成、存
 需要 [Python 3.11 以上](https://www.python.org/downloads/)和原项目的 [TBHHelper v1.4.3](https://github.com/buguniaoOVO/TBHHelper/releases/tag/v1.4.3)（下载后解压），游戏内脚本会从原版 exe 里提取再打补丁。
 
 ```powershell
-git clone https://github.com/xiao03335566/TBHButler.git
-cd TBHButler
+git clone https://github.com/xiao03335566/TBHButler.git   # 或 https://gitee.com/whispering-stream11/tbh-little-butler.git
+cd TBHButler   # 从 Gitee 克隆的是 tbh-little-butler
 powershell -ExecutionPolicy Bypass -File .\build.ps1 -SourceExe "D:\TBHHelper-v1.4.3\TBH助手.exe"
 ```
 

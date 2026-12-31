@@ -1,8 +1,8 @@
 # -*- coding: utf-8 -*-
-"""自己更新自己：看 GitHub 上有没有新版，下载、核对 SHA-256、替换程序文件。
-发布前生成要一起上传的 update.json：python updater.py TBHButler.exe 1.0.37
+"""自己更新自己：看 Gitee、GitHub 上有没有新版，下载、核对 SHA-256、替换程序文件。
+发布前生成要一起上传的 update.json（两边传同一份）：python updater.py TBHButler.exe 1.0.38
 
-联网的活在单独的线程里，界面只看 state、text。只认本仓库的发布页，不带任何账号或个人信息。
+联网的活在单独的线程里，界面只看 state、text。只认下面这两个发布页，不带任何账号或个人信息。
 """
 import ctypes
 import hashlib
@@ -18,11 +18,15 @@ import urllib.request
 
 REPO = 'xiao03335566/TBHButler'
 LATEST_URL = 'https://api.github.com/repos/%s/releases/latest' % REPO
-PAGE_PREFIX = 'https://github.com/%s/releases/' % REPO
 ASSET_NAME = 'TBHButler.exe'
 # 先读随每一版上传的小文件：GitHub 的查询接口按 IP 限次数，很多人共用一个代理出口时经常用完
 MANIFEST_NAME = 'update.json'
-MANIFEST_URL = PAGE_PREFIX + 'latest/download/' + MANIFEST_NAME
+# 发布页，排前面的先用：Gitee 在国内不用代理。两边传的是同一个 exe，一边下不了就换另一边
+PAGES = {'Gitee': 'https://gitee.com/whispering-stream11/tbh-little-butler/releases/',
+         'GitHub': 'https://github.com/%s/releases/' % REPO}
+MANIFEST_URLS = {'Gitee': PAGES['Gitee'] + 'download/latest/' + MANIFEST_NAME,
+                 'GitHub': PAGES['GitHub'] + 'latest/download/' + MANIFEST_NAME}
+LATEST_PAGE = PAGES['Gitee'] + 'latest'
 MAX_BYTES = 300 * 1024 * 1024
 CHECK_SECONDS = 24 * 3600
 RETRY_SECONDS = 3600
@@ -34,22 +38,24 @@ def version_key(text):
     return tuple(int(x) for x in m.groups()) if m else None
 
 
-def parse_release(data):
-    """发布信息里挑出要用的；缺了校验值或地址不是本仓库的，就不能自动更新。"""
+def parse_release(data, site):
+    """发布信息里挑出要用的；缺了校验值就不能自动更新。下载地址按版本号自己拼，不用信息里写的。"""
     version = version_key(data.get('tag_name'))
     if not version:
         raise ValueError('认不出最新版的版本号')
-    out = {'version': '%d.%d.%d' % version, 'page': PAGE_PREFIX + 'tag/v%d.%d.%d' % version, 'url': '', 'sha256': '', 'size': 0}
+    tag = 'v%d.%d.%d' % version
+    out = {'version': tag[1:], 'page': PAGES[site] + 'tag/' + tag, 'urls': {}, 'sha256': '', 'size': 0}
     for a in data.get('assets') or []:
         m = re.fullmatch(r'sha256:([0-9a-f]{64})', str(a.get('digest') or ''))
-        url = str(a.get('browser_download_url') or '')
-        if a.get('name') == ASSET_NAME and m and url.startswith(PAGE_PREFIX + 'download/'):
-            out.update(url=url, sha256=m.group(1), size=int(a.get('size') or 0))
+        if a.get('name') == ASSET_NAME and m:
+            sites = [site] + [s for s in PAGES if s != site]   # 查到新版的那边先下
+            out.update(urls={s: PAGES[s] + 'download/%s/%s' % (tag, ASSET_NAME) for s in sites},
+                       sha256=m.group(1), size=int(a.get('size') or 0))
     return out
 
 
 def make_manifest(exe, version):
-    """写在 exe 旁边，内容和查询接口给的一样。"""
+    """写在 exe 旁边，内容和 GitHub 查询接口给的一样。地址写 GitHub 的：1.0.37 只认它。"""
     if not version_key(version):
         raise ValueError('版本号要写成 1.2.3')
     with open(exe, 'rb') as f:
@@ -59,15 +65,15 @@ def make_manifest(exe, version):
     with open(path, 'w', encoding='utf-8') as f:
         json.dump({'tag_name': tag, 'assets': [{
             'name': ASSET_NAME, 'size': len(body), 'digest': 'sha256:' + hashlib.sha256(body).hexdigest(),
-            'browser_download_url': PAGE_PREFIX + 'download/%s/%s' % (tag, ASSET_NAME)}]}, f, indent=1)
+            'browser_download_url': PAGES['GitHub'] + 'download/%s/%s' % (tag, ASSET_NAME)}]}, f, indent=1)
     return path
 
 
-def error_text(e):
+def error_text(e, site=''):
     if isinstance(e, urllib.error.HTTPError):
-        return 'GitHub 限制了查询次数，过一小时再试' if e.code in (403, 429) else 'GitHub 返回 %d' % e.code
+        return '%s 限制了访问次数' % site if e.code in (403, 429) else '%s 返回 %d' % (site, e.code)
     if isinstance(e, (urllib.error.URLError, TimeoutError, ConnectionError)):
-        return '连不上 GitHub，可能要开代理'
+        return '连不上 %s' % site
     if isinstance(e, PermissionError):
         return '程序所在的文件夹不能写，或文件正被占用'
     return str(e)[:100] or type(e).__name__
@@ -158,22 +164,31 @@ class Updater:
         self.next_at = time.time() + CHECK_SECONDS
         return self._run(self._check) if self._begin('checking', '正在检查更新…') else None
 
-    def _read(self, url):
+    def _read(self, url, site):
         req = urllib.request.Request(url, headers={'User-Agent': 'TBHButler', 'Accept': '*/*'})
         with self.opener(req, timeout=20) as r:
-            return parse_release(json.loads(r.read(4 * 1024 * 1024).decode('utf-8')))
+            return parse_release(json.loads(r.read(4 * 1024 * 1024).decode('utf-8')), site)
 
     def _check(self):
-        try:
+        best, errors = None, []
+        for site, url in [*MANIFEST_URLS.items(), ('GitHub', LATEST_URL)]:
+            if url == LATEST_URL and best:   # 两边的 update.json 都没读到才用查询接口
+                break
             try:
-                self.release = self._read(MANIFEST_URL)
-            except (OSError, ValueError):   # 那一版没带 update.json，或者没下成
-                self.release = self._read(LATEST_URL)
-        except Exception as e:
+                got = self._read(url, site)
+            except Exception as e:
+                errors.append(error_text(e, site))
+                continue
+            if not best or version_key(got['version']) > version_key(best['version']):
+                best = got
+            if version_key(best['version']) > version_key(self.version):
+                break   # 没有新版时才接着问另一边，免得哪边忘了传
+        if not best:
             self.next_at = time.time() + RETRY_SECONDS
-            self.text, self.state = '检查更新失败：%s' % error_text(e), 'failed'
+            self.text, self.state = '检查更新失败：%s' % '，'.join(dict.fromkeys(errors)), 'failed'
             return
-        new = self.release['version']
+        self.release = best
+        new = best['version']
         if version_key(new) <= version_key(self.version):
             self.text, self.state = '已是最新版 v%s（%s 检查）' % (self.version, time.strftime('%m-%d %H:%M')), 'latest'
             return
@@ -183,7 +198,7 @@ class Updater:
             self.log('[更新] 有新版 v%s，点右下角的“更新到 v%s”就会自动下载、替换并重开。' % (new, new))
 
     def can_install(self):
-        return bool(self.exe and self.release and self.release['url'])
+        return bool(self.exe and self.release and self.release['urls'])
 
     def install(self):
         """下载并替换。换好后 state 变成 ready，由界面退出、重开。"""
@@ -192,12 +207,21 @@ class Updater:
         return self._run(self._install)
 
     def _install(self):
-        r, new = self.release, self.exe + '.new'
+        r, new, site, errors = self.release, self.exe + '.new', '', []
 
         def progress(done):
-            self.text = '正在下载 v%s：%d%%（%.1f / %.1f MB）' % (r['version'], done * 100 // r['size'], done / 1048576, r['size'] / 1048576)
+            self.text = '正在从 %s 下载 v%s：%d%%（%.1f / %.1f MB）' % (site, r['version'], done * 100 // r['size'], done / 1048576, r['size'] / 1048576)
         try:
-            download(r['url'], new, r['size'], r['sha256'], progress, self.opener)
+            for site, url in r['urls'].items():
+                try:
+                    download(url, new, r['size'], r['sha256'], progress, self.opener)
+                    break
+                except PermissionError:   # 是本机写不了，换一边也没用
+                    raise
+                except Exception as e:
+                    errors.append(error_text(e, site))
+            else:
+                raise ValueError('，'.join(errors))
             try:
                 swap(self.exe, new)
             finally:

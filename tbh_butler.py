@@ -21,7 +21,7 @@ import tray
 import updater
 
 APP_NAME = 'TBH小管家'
-VERSION = '1.0.37'
+VERSION = '1.0.38'
 CREDIT = '基于 buguniaoOVO/TBHHelper（TBH助手，by 阿丸AWan）二次开发'
 GAME_EXE = 'taskbarhero.exe'
 STEAM_APP_ID = '3678970'  # TaskbarHero 的 Steam 编号
@@ -2254,7 +2254,7 @@ class App(tk.Tk):
         self.after(800, self.destroy)
 
     def on_release_page(self):
-        os.startfile(self.updater.release['page'] if self.updater.release else updater.PAGE_PREFIX + 'latest')
+        os.startfile(self.updater.release['page'] if self.updater.release else updater.LATEST_PAGE)
 
     def on_update(self):
         if self.updater.can_install():

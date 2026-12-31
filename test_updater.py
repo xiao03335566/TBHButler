@@ -15,23 +15,30 @@ BODY = b'MZ' + b'new' * 200000
 def release(tag='v1.0.38', body=BODY, **asset):
     return {'tag_name': tag, 'assets': [dict({
         'name': 'TBHButler.exe', 'size': len(body), 'digest': 'sha256:' + hashlib.sha256(body).hexdigest(),
-        'browser_download_url': updater.PAGE_PREFIX + 'download/%s/TBHButler.exe' % tag}, **asset)]}
+        'browser_download_url': updater.PAGES['GitHub'] + 'download/%s/TBHButler.exe' % tag}, **asset)]}
 
 
-NO_MANIFEST = urllib.error.HTTPError(updater.MANIFEST_URL, 404, 'x', {}, None)
+NO_MANIFEST = urllib.error.HTTPError('x', 404, 'x', {}, None)
+OFFLINE = urllib.error.URLError('x')
 
 
-def rig(tmp_path, data, body=BODY, version='1.0.37', manifest=NO_MANIFEST):
-    """假的 GitHub：查询给 data，下载给 body；是异常就抛出来。"""
-    exe, logs = tmp_path / '小管家.exe', []
+def rig(tmp_path, data, body=BODY, version='1.0.37', manifest=NO_MANIFEST, gitee=NO_MANIFEST, gitee_body=None):
+    """假的两个发布页：GitHub 接口给 data、update.json 给 manifest、下载给 body；Gitee 给 gitee、gitee_body。是异常就抛出来。"""
+    exe, logs, asked = tmp_path / '小管家.exe', [], []
     exe.write_bytes(b'old')
 
     def opener(req, timeout):
-        got = {updater.LATEST_URL: data, updater.MANIFEST_URL: manifest}.get(req.full_url, body)
+        url = req.full_url
+        on_gitee = url.startswith(updater.PAGES['Gitee'])
+        got = {updater.LATEST_URL: data, updater.MANIFEST_URLS['GitHub']: manifest, updater.MANIFEST_URLS['Gitee']: gitee}.get(
+            url, body if gitee_body is None or not on_gitee else gitee_body)
+        asked.append(('Gitee' if on_gitee else 'GitHub') + (' exe' if url.endswith('.exe') else ''))
         if isinstance(got, Exception):
             raise got
         return io.BytesIO(got if isinstance(got, bytes) else json.dumps(got).encode())
-    return updater.Updater(version, str(exe), logs.append, opener), exe, logs
+    u = updater.Updater(version, str(exe), logs.append, opener)
+    u.asked = asked
+    return u, exe, logs
 
 
 def names(tmp_path):
@@ -79,8 +86,7 @@ def test_swap_failure_puts_old_one_back(tmp_path):
     assert exe.read_bytes() == b'old' and names(tmp_path) == ['a.exe']
 
 
-@pytest.mark.parametrize('asset', [{'digest': None}, {'name': 'other.exe'}, {'browser_download_url': 'https://example.com/TBHButler.exe'},
-                                   {'browser_download_url': 'https://github.com/someone/TBHButler/releases/download/v1/TBHButler.exe'}])
+@pytest.mark.parametrize('asset', [{'digest': None}, {'name': 'other.exe'}])
 def test_unverifiable_release_is_only_announced(tmp_path, asset):
     u, exe, _logs = rig(tmp_path, release(**asset))
     u.check().join()
@@ -133,7 +139,7 @@ def test_manifest_is_enough_when_api_is_rate_limited(tmp_path):
     (out / 'TBHButler.exe').write_bytes(BODY)
     path = updater.make_manifest(str(out / 'TBHButler.exe'), '1.0.38')
     manifest = json.load(open(path, encoding='utf-8'))
-    assert updater.parse_release(manifest) == updater.parse_release(release())
+    assert updater.parse_release(manifest, 'GitHub') == updater.parse_release(release(), 'GitHub')
     u, exe, _logs = rig(tmp_path, urllib.error.HTTPError(updater.LATEST_URL, 403, 'x', {}, None), manifest=manifest)
     u.check().join()
     u.install().join()
@@ -144,3 +150,63 @@ def test_broken_manifest_falls_back_to_api(tmp_path):
     u, _exe, _logs = rig(tmp_path, release(), manifest=b'<html>')
     u.check().join()
     assert u.state == 'found' and u.can_install()
+
+
+def test_gitee_first_without_touching_github(tmp_path):
+    u, exe, _logs = rig(tmp_path, OFFLINE, OFFLINE, manifest=OFFLINE, gitee=release(), gitee_body=BODY)
+    u.check().join()
+    assert u.release['page'].startswith(updater.PAGES['Gitee'])
+    u.install().join()
+    assert u.state == 'ready' and exe.read_bytes() == BODY
+    assert u.asked == ['Gitee', 'Gitee exe']
+
+
+@pytest.mark.parametrize('bad', [NO_MANIFEST, OFFLINE, BODY[:1000], BODY[:-1] + b'x', b'<html>'], ids=['没传', '连不上', '断了', '不对', '网页'])
+def test_bad_gitee_download_falls_back_to_github(tmp_path, bad):
+    u, exe, _logs = rig(tmp_path, OFFLINE, gitee=release(), gitee_body=bad)
+    u.check().join()
+    u.install().join()
+    assert u.state == 'ready' and exe.read_bytes() == BODY
+    assert u.asked == ['Gitee', 'Gitee exe', 'GitHub exe']
+    assert names(tmp_path) == ['小管家-上一版.exe', '小管家.exe']
+
+
+def test_newer_version_only_on_github_is_found(tmp_path):
+    u, exe, _logs = rig(tmp_path, OFFLINE, manifest=release(), gitee=release('v1.0.37'), gitee_body=NO_MANIFEST)
+    u.check().join()
+    assert u.state == 'found' and u.release['page'].startswith(updater.PAGES['GitHub'])
+    u.install().join()
+    assert u.state == 'ready' and exe.read_bytes() == BODY
+
+
+def test_latest_on_gitee_is_enough_when_github_is_blocked(tmp_path):
+    u, _exe, _logs = rig(tmp_path, OFFLINE, manifest=OFFLINE, gitee=release('v1.0.37'))
+    u.check().join()
+    assert u.state == 'latest' and u.asked == ['Gitee', 'GitHub']
+
+
+def test_failure_names_both_sites(tmp_path):
+    u, exe, _logs = rig(tmp_path, OFFLINE, OFFLINE, manifest=OFFLINE, gitee=OFFLINE)
+    u.check().join()
+    assert u.state == 'failed' and u.text == '检查更新失败：连不上 Gitee，连不上 GitHub'
+    u, exe, _logs = rig(tmp_path, OFFLINE, OFFLINE, gitee=release())
+    u.check().join()
+    u.install().join()
+    assert '连不上 Gitee，连不上 GitHub' in u.text and exe.read_bytes() == b'old'
+
+
+def test_unwritable_folder_does_not_try_the_other_site(tmp_path, monkeypatch):
+    u, exe, _logs = rig(tmp_path, OFFLINE, gitee=release())
+    u.check().join()
+
+    def denied(*_a):
+        raise PermissionError('x')
+    monkeypatch.setattr(updater, 'download', denied)
+    u.install().join()
+    assert '不能写' in u.text and u.state == 'found' and exe.read_bytes() == b'old'
+
+
+def test_download_address_ignores_what_the_manifest_says(tmp_path):
+    r = updater.parse_release(release(browser_download_url='https://example.com/TBHButler.exe'), 'Gitee')
+    assert list(r['urls']) == ['Gitee', 'GitHub']
+    assert all(url == updater.PAGES[site] + 'download/v1.0.38/TBHButler.exe' for site, url in r['urls'].items())
